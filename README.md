@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icon-1024.png" width="84" alt="detent app icon" />
+</p>
+
 # detent
 
 **An agent-native, cross-platform mouse feel daemon in Rust.**

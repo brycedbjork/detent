@@ -54,7 +54,7 @@ acceleration = 0.6875
 
 [[apps]]
 name = "Ponzu"
-match = ["com.ponzu.Ponzu", "ponzu", "Ponzu.exe"]
+match = ["design.ponzu.app", "com.ponzu.Ponzu", "ponzu", "Ponzu.exe"]
 thumb_mode = "smooth_pan"
 thumb_speed = 1.15
 zoom_gain = 1.55
