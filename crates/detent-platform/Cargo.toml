@@ -1,0 +1,17 @@
+[package]
+name = "detent-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform OS backends for detent (macOS IOKit/CGEventTap/CVDisplayLink/NSStatusItem, Linux hidraw/evdev/uinput, Windows RawInput/SendInput)."
+
+[dependencies]
+detent-core = { path = "../detent-core" }
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1.2"

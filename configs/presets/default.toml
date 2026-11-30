@@ -1,0 +1,45 @@
+# detent preset: universal smooth scrolling + decoupled zoom for any mouse
+version = 1
+
+[device]
+wheel_mode = "free_spin"
+hi_res_wheel = true
+divert_thumb = false
+rearm_on_wake = true
+
+[vertical]
+enabled = true
+base_speed = 3.0
+acceleration = 18.0
+glide_ms = 175
+brake = 1.0
+invert = false
+shift_boost = 3.0
+
+[thumb]
+mode = "smooth_pan"
+speed = 1.0
+acceleration = 1.0
+invert = false
+swipe_idle_ms = 140
+
+[zoom]
+enabled = true
+modifier = "primary"
+gain = 1.25
+acceleration = 1.2
+invert = false
+end_delay_ms = 110
+shift_boost = 2.5
+
+[middle_pan]
+enabled = false
+inertia = true
+gain = 1.0
+invert = false
+decay_ms = 220
+
+[pointer]
+enabled = false
+speed = 1.0
+acceleration = 0.0

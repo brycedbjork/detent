@@ -1,0 +1,77 @@
+# detent
+
+**An agent-native, cross-platform mouse feel daemon in Rust.**
+
+`detent` replaces bloated per-OS mouse utilities with one fast, open-source daemon driven by a single filesystem `config.toml` — zero settings GUI, just a tiny tray/menu-bar status icon confirming it is active. Setup, hardware discovery, curve tuning, and per-app overrides are done conversationally through your coding agent (Claude Code, Codex, Antigravity, Cursor, etc.).
+
+## Why detent?
+
+1. **Agent-native by design.** Instead of clicking through 8 tabs of cryptic sliders and binary plists, install `detent`'s built-in skill (`detent skill install`) and tell your agent what feels off (*"make Cmd+Scroll zoom 30% faster in Ponzu without changing vertical scroll, and let my thumb wheel swipe-to-reply in Messages"*). `detent` gives agents structured JSON commands (`doctor`, `devices`, `schema`, `explain`, `monitor`, `config set`, `rollback`) with automatic config snapshots so no tweak can ever break your mouse.
+2. **Decoupled physics.** Vertical wheel, horizontal thumb wheel, `Cmd/Ctrl+Scroll` pinch zoom, middle-click inertial pan, and optional pointer acceleration each run on independent integrators. Tuning zoom never corrupts vertical scrolling.
+3. **Per-app thumb wheel modes.** Keep continuous optical horizontal panning globally (Ponzu, Figma, browsers) while automatically emitting native phased trackpad two-finger swipes in Apple Messages and Mail.
+4. **First-class Logitech HID++ 2.0 + universal mouse support.** Speaks HID++ 2.0 (`0x2111` SmartShift/Free-Spin, `0x2121` 8× Hi-Res Wheel, `0x2150` Diverted Thumb Wheel, `0x1004` Battery) directly to mice like the MX Master 3S over Logi Bolt/Unifying — explicitly skipping paired keyboards on the same receiver, and automatically re-arming volatile hardware settings on wake. Standard USB/Bluetooth mice also get the full smooth-scroll, zoom, middle-pan, and pointer engine.
+5. **Cross-platform feel from one file.** Sync `~/.config/detent/config.toml` via git dotfiles across macOS, Linux, and Windows using `zoom.modifier = "primary"` and multi-OS app matchers.
+
+## Quick Start
+
+```bash
+# Build & install locally
+cargo install --path crates/detent-cli
+
+# Install the bundled Agent Skill (Claude Code, Antigravity, Codex, etc.)
+detent skill install
+
+# Generate a starter config (or let your agent probe & generate one for you)
+detent init --preset mx-master-3s-canvas
+
+# Check permissions, connected mice, and conflicting mouse utilities
+detent doctor --json
+detent devices --json
+
+# Run the daemon (shows a tiny tray/menu-bar status icon; pass --no-tray for pure headless)
+detent run
+```
+
+### macOS App Bundle & Auto-Start (Recommended)
+
+macOS ties Accessibility and Input Monitoring trust to a signed bundle identity. To keep permissions stable across rebuilds:
+
+```bash
+./scripts/bundle-macos.sh
+./scripts/install-launchagent.sh
+```
+
+## Agent-Native CLI
+
+| Command | Purpose |
+| --- | --- |
+| `detent doctor --json` | Check OS permissions, receiver visibility, config health, and conflicting apps |
+| `detent devices --json` | Probe Logitech HID++ 2.0 slots (product name, features, battery) & connected mice |
+| `detent schema` | Emit the full JSON Schema for `config.toml` directly from Rust types |
+| `detent config path \| show \| set <k> <v>` | Inspect or safely mutate `~/.config/detent/config.toml` with automatic snapshots |
+| `detent validate [path]` | Validate a TOML config before applying |
+| `detent explain --app <id> --json` | Show resolved vertical, thumb, zoom, and pan settings for any app |
+| `detent monitor --json --seconds 5` | Stream live decoded input → output events from the running daemon |
+| `detent reload \| pause \| resume` | Control the running daemon over local IPC |
+| `detent clutch <free\|ratchet\|smartshift>` | Switch MagSpeed wheel clutch mode live |
+| `detent rollback` | Instantly revert to the previous config snapshot |
+| `detent skill print \| install` | Print or install the bundled `skills/detent/SKILL.md` |
+
+## Cross-Platform Status
+
+| Platform | HID++ 2.0 | Input Hook & Smooth Injection | Active App Resolver | Minimal Tray Icon | Status |
+| --- | --- | --- | --- | --- | --- |
+| **macOS** | `IOHIDManager` (`0xFF00/0x01`) | `CGEventTap` + 120Hz `CVDisplayLink` + `NSEventTypeMagnify` / `FluidTouchGesture` | `NSWorkspace` PID map + wake observer | Native `NSStatusItem` | **Full v1** |
+| **Linux** | `/dev/hidraw*` sysfs + `hidraw` I/O | `evdev` + `uinput` virtual hi-res wheel/touchpad | Hyprland / Sway / X11 window resolver | StatusNotifierItem (`SNI`) | **Core + HID++ probe + backend scaffold** |
+| **Windows** | Win32 HID (`SetupAPI` / `HidD`) | `WH_MOUSE_LL` + `RAWINPUT` + `SendInput` | `GetForegroundWindow` + exe name | `Shell_NotifyIconW` | **Core + backend scaffold** |
+
+## Config Location
+
+- **macOS & Linux**: `$DETENT_CONFIG` → `$XDG_CONFIG_HOME/detent/config.toml` → `~/.config/detent/config.toml`
+- **Windows**: `$DETENT_CONFIG` → `%APPDATA%\detent\config.toml`
+
+Every mutation writes a timestamped backup under `history/` and maintains `last-good.toml` so invalid edits never interrupt your mouse.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

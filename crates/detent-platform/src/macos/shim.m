@@ -1,0 +1,925 @@
+#import <Cocoa/Cocoa.h>
+#import <IOKit/hid/IOHIDManager.h>
+#import <IOKit/hid/IOHIDLib.h>
+#import <CoreVideo/CoreVideo.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <pthread.h>
+#import <mach/mach_time.h>
+#import <math.h>
+#import <stdint.h>
+#import <stdbool.h>
+#import <string.h>
+
+static const int64_t DETENT_MAGIC_TAG = 0x44544E54; // "DTNT"
+static const int32_t LOGITECH_VID = 0x046D;
+static const int32_t LOGITECH_HIDPP_PAGE = 0xFF00;
+
+// Modifier bitmask matching Rust side
+static const uint32_t MOD_CMD   = 1u << 0;
+static const uint32_t MOD_CTRL  = 1u << 1;
+static const uint32_t MOD_SHIFT = 1u << 2;
+static const uint32_t MOD_ALT   = 1u << 3;
+
+typedef struct {
+    uint16_t vendor_id;
+    uint16_t product_id;
+    uint16_t usage_page;
+    uint16_t usage;
+    char product_name[128];
+    char transport[32];
+} DetentHidReceiverInfo;
+
+typedef void (*DetentHidNotifyFn)(void *ctx, const uint8_t *report, size_t len);
+
+typedef struct {
+    bool (*on_wheel)(void *ctx, double dx, double dy, bool hi_res, uint32_t mods,
+                     int32_t pid, const char *bundle_id, const char *proc_name,
+                     double cx, double cy, uint64_t ts_ms, bool *needs_tick_out);
+    bool (*on_middle_button)(void *ctx, bool pressed, int32_t pid,
+                             const char *bundle_id, const char *proc_name,
+                             double cx, double cy, uint64_t ts_ms, bool *needs_tick_out);
+    bool (*on_pointer_move)(void *ctx, double dx, double dy, int32_t pid,
+                            const char *bundle_id, const char *proc_name,
+                            double cx, double cy, uint64_t ts_ms, bool *needs_tick_out);
+    bool (*on_tick)(void *ctx, double dt_ms, uint64_t ts_ms);
+    void (*on_wake)(void *ctx);
+    bool (*on_tray_toggle_pause)(void *ctx);
+    void (*on_tray_reload)(void *ctx);
+    void (*on_tray_open_config)(void *ctx);
+    void (*on_tray_quit)(void *ctx);
+} DetentCallbacks;
+
+static uint64_t detent_now_ms(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    uint64_t t = mach_absolute_time();
+    return (t * tb.numer) / (tb.denom * 1000000ULL);
+}
+
+static int64_t line_delta_from_px(double px) {
+    if (fabs(px) < 0.01) return 0;
+    double scaled = px / 10.0;
+    double rounded = round(scaled);
+    if (fabs(rounded) < 1.0) {
+        return px > 0.0 ? 1 : -1;
+    }
+    return (int64_t)rounded;
+}
+
+// ============================================================================
+// Permissions
+// ============================================================================
+
+bool detent_macos_ax_trusted(bool prompt) {
+    if (!prompt) {
+        return AXIsProcessTrusted();
+    }
+    NSDictionary *opts = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+    return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+}
+
+int32_t detent_macos_hid_listen_access(void) {
+    return CGPreflightListenEventAccess() ? 0 : 2;
+}
+
+// ============================================================================
+// Logitech HID++ 2.0 IOHIDManager Transport
+// ============================================================================
+
+static int32_t hid_prop_int(IOHIDDeviceRef dev, CFStringRef key) {
+    CFTypeRef val = IOHIDDeviceGetProperty(dev, key);
+    if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+        int32_t out = 0;
+        CFNumberGetValue((CFNumberRef)val, kCFNumberSInt32Type, &out);
+        return out;
+    }
+    return 0;
+}
+
+static void hid_prop_str(IOHIDDeviceRef dev, CFStringRef key, char *dst, size_t cap) {
+    dst[0] = '\0';
+    CFTypeRef val = IOHIDDeviceGetProperty(dev, key);
+    if (val && CFGetTypeID(val) == CFStringGetTypeID()) {
+        CFStringGetCString((CFStringRef)val, dst, (CFIndex)cap, kCFStringEncodingUTF8);
+    }
+}
+
+size_t detent_macos_list_logitech_receivers(DetentHidReceiverInfo *out, size_t max_count) {
+    IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!mgr) return 0;
+
+    NSDictionary *match = @{
+        @kIOHIDVendorIDKey: @(LOGITECH_VID),
+        @kIOHIDPrimaryUsagePageKey: @(LOGITECH_HIDPP_PAGE),
+    };
+    IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
+    if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        CFRelease(mgr);
+        return 0;
+    }
+
+    CFSetRef devices = IOHIDManagerCopyDevices(mgr);
+    size_t count = 0;
+    if (devices) {
+        CFIndex n = CFSetGetCount(devices);
+        if (n > 0) {
+            IOHIDDeviceRef *arr = calloc((size_t)n, sizeof(IOHIDDeviceRef));
+            CFSetGetValues(devices, (const void **)arr);
+            for (CFIndex i = 0; i < n && count < max_count; i++) {
+                IOHIDDeviceRef d = arr[i];
+                int32_t max_out = hid_prop_int(d, CFSTR(kIOHIDMaxOutputReportSizeKey));
+                if (max_out < 7) continue;
+                DetentHidReceiverInfo *info = &out[count++];
+                memset(info, 0, sizeof(*info));
+                info->vendor_id = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDVendorIDKey));
+                info->product_id = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDProductIDKey));
+                info->usage_page = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDPrimaryUsagePageKey));
+                info->usage = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDPrimaryUsageKey));
+                hid_prop_str(d, CFSTR(kIOHIDProductKey), info->product_name, sizeof(info->product_name));
+                hid_prop_str(d, CFSTR(kIOHIDTransportKey), info->transport, sizeof(info->transport));
+            }
+            free(arr);
+        }
+        CFRelease(devices);
+    }
+
+    IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
+    CFRelease(mgr);
+    return count;
+}
+
+typedef struct {
+    IOHIDManagerRef mgr;
+    IOHIDDeviceRef device;
+    uint8_t input_buf[64];
+
+    pthread_t thread;
+    CFRunLoopRef runloop;
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    bool ready;
+    bool closing;
+
+    // Pending sync transaction filter
+    bool waiting_reply;
+    uint8_t expect_dev_idx;
+    uint8_t expect_feat_idx;
+    uint8_t expect_sw_id;
+    bool got_reply;
+    uint8_t reply_buf[64];
+    size_t reply_len;
+
+    DetentHidNotifyFn notify_cb;
+    void *notify_ctx;
+} DetentHidHandle;
+
+static void hid_input_report_cb(void *context, IOReturn result, void *sender,
+                                IOHIDReportType type, uint32_t reportID,
+                                uint8_t *report, CFIndex reportLength) {
+    (void)result; (void)sender; (void)type; (void)reportID;
+    DetentHidHandle *h = (DetentHidHandle *)context;
+    if (!h || !report || reportLength < 7) return;
+    size_t len = (size_t)reportLength;
+    if (len > 64) len = 64;
+
+    bool matched_reply = false;
+    DetentHidNotifyFn cb = NULL;
+    void *cb_ctx = NULL;
+
+    pthread_mutex_lock(&h->lock);
+    if (h->waiting_reply && (report[0] == 0x10 || report[0] == 0x11)) {
+        bool same_dev = (report[1] == h->expect_dev_idx);
+        bool is_err = (report[2] == 0xFF || report[2] == 0x8F);
+        bool is_hidpp1_reg = (h->expect_dev_idx == 0xFF) && (report[2] == h->expect_feat_idx);
+        bool same_feat_sw = (report[2] == h->expect_feat_idx) && ((report[3] & 0x0F) == h->expect_sw_id);
+        if (same_dev && (same_feat_sw || is_hidpp1_reg || is_err)) {
+            memcpy(h->reply_buf, report, len);
+            h->reply_len = len;
+            h->got_reply = true;
+            h->waiting_reply = false;
+            matched_reply = true;
+            pthread_cond_broadcast(&h->cond);
+        }
+    }
+    if (!matched_reply) {
+        cb = h->notify_cb;
+        cb_ctx = h->notify_ctx;
+    }
+    pthread_mutex_unlock(&h->lock);
+
+    if (!matched_reply && cb) {
+        cb(cb_ctx, report, len);
+    }
+}
+
+static void *hid_thread_main(void *arg) {
+    DetentHidHandle *h = (DetentHidHandle *)arg;
+    @autoreleasepool {
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+
+        pthread_mutex_lock(&h->lock);
+        h->runloop = rl;
+        if (h->device) {
+            IOHIDDeviceScheduleWithRunLoop(h->device, rl, kCFRunLoopDefaultMode);
+            IOHIDDeviceRegisterInputReportCallback(
+                h->device, h->input_buf, sizeof(h->input_buf), hid_input_report_cb, h);
+        }
+        h->ready = true;
+        pthread_cond_broadcast(&h->cond);
+        pthread_mutex_unlock(&h->lock);
+
+        CFRunLoopRun();
+
+        if (h->device) {
+            IOHIDDeviceUnscheduleFromRunLoop(h->device, rl, kCFRunLoopDefaultMode);
+        }
+    }
+    return NULL;
+}
+
+void *detent_macos_hid_open(void) {
+    IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (!mgr) return NULL;
+
+    NSDictionary *match = @{
+        @kIOHIDVendorIDKey: @(LOGITECH_VID),
+        @kIOHIDPrimaryUsagePageKey: @(LOGITECH_HIDPP_PAGE),
+    };
+    IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
+    if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
+        CFRelease(mgr);
+        return NULL;
+    }
+
+    IOHIDDeviceRef chosen = NULL;
+    CFSetRef devices = IOHIDManagerCopyDevices(mgr);
+    if (devices) {
+        CFIndex n = CFSetGetCount(devices);
+        if (n > 0) {
+            IOHIDDeviceRef *arr = calloc((size_t)n, sizeof(IOHIDDeviceRef));
+            CFSetGetValues(devices, (const void **)arr);
+            for (CFIndex i = 0; i < n; i++) {
+                IOHIDDeviceRef d = arr[i];
+                int32_t max_out = hid_prop_int(d, CFSTR(kIOHIDMaxOutputReportSizeKey));
+                int32_t max_in = hid_prop_int(d, CFSTR(kIOHIDMaxInputReportSizeKey));
+                if (max_out >= 20 && max_in >= 20) {
+                    IOReturn open_kr = IOHIDDeviceOpen(d, kIOHIDOptionsTypeNone);
+                    if (open_kr == kIOReturnSuccess) {
+                        chosen = d;
+                        CFRetain(chosen);
+                        break;
+                    } else {
+                        fprintf(stderr, "[detent-hid] IOHIDDeviceOpen failed: 0x%x\n", open_kr);
+                    }
+                }
+            }
+            free(arr);
+        }
+        CFRelease(devices);
+    }
+
+    if (!chosen) {
+        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
+        CFRelease(mgr);
+        return NULL;
+    }
+
+    DetentHidHandle *h = calloc(1, sizeof(DetentHidHandle));
+    h->mgr = mgr;
+    h->device = chosen;
+    pthread_mutex_init(&h->lock, NULL);
+    pthread_cond_init(&h->cond, NULL);
+
+    if (pthread_create(&h->thread, NULL, hid_thread_main, h) != 0) {
+        IOHIDDeviceClose(chosen, kIOHIDOptionsTypeNone);
+        CFRelease(chosen);
+        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
+        CFRelease(mgr);
+        pthread_mutex_destroy(&h->lock);
+        pthread_cond_destroy(&h->cond);
+        free(h);
+        return NULL;
+    }
+
+    pthread_mutex_lock(&h->lock);
+    while (!h->ready) {
+        pthread_cond_wait(&h->cond, &h->lock);
+    }
+    pthread_mutex_unlock(&h->lock);
+    return h;
+}
+
+void detent_macos_hid_set_notify(void *handle, DetentHidNotifyFn cb, void *ctx) {
+    DetentHidHandle *h = (DetentHidHandle *)handle;
+    if (!h) return;
+    pthread_mutex_lock(&h->lock);
+    h->notify_cb = cb;
+    h->notify_ctx = ctx;
+    pthread_mutex_unlock(&h->lock);
+}
+
+int32_t detent_macos_hid_send(void *handle, const uint8_t *report, size_t len) {
+    DetentHidHandle *h = (DetentHidHandle *)handle;
+    if (!h || !h->device || !report || len == 0) return -1;
+    IOReturn kr = IOHIDDeviceSetReport(h->device, kIOHIDReportTypeOutput,
+                                       (CFIndex)report[0], report, (CFIndex)len);
+    return kr == kIOReturnSuccess ? 0 : (int32_t)kr;
+}
+
+int32_t detent_macos_hid_transact(void *handle, const uint8_t *tx, size_t tx_len,
+                                  uint8_t *rx_out, size_t rx_cap, uint32_t timeout_ms) {
+    DetentHidHandle *h = (DetentHidHandle *)handle;
+    if (!h || !h->device || !tx || tx_len < 7 || !rx_out || rx_cap < 7) return -1;
+
+    pthread_mutex_lock(&h->lock);
+    h->waiting_reply = true;
+    h->got_reply = false;
+    h->expect_dev_idx = tx[1];
+    h->expect_feat_idx = tx[2];
+    h->expect_sw_id = tx[3] & 0x0F;
+    pthread_mutex_unlock(&h->lock);
+
+    IOReturn kr = IOHIDDeviceSetReport(h->device, kIOHIDReportTypeOutput,
+                                       (CFIndex)tx[0], tx, (CFIndex)tx_len);
+    if (kr != kIOReturnSuccess) {
+        pthread_mutex_lock(&h->lock);
+        h->waiting_reply = false;
+        pthread_mutex_unlock(&h->lock);
+        return -2;
+    }
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t add_ns = (uint64_t)timeout_ms * 1000000ULL;
+    ts.tv_sec += (time_t)(add_ns / 1000000000ULL);
+    ts.tv_nsec += (long)(add_ns % 1000000000ULL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    int32_t ret = -3; // timeout
+    pthread_mutex_lock(&h->lock);
+    while (!h->got_reply && !h->closing) {
+        int wr = pthread_cond_timedwait(&h->cond, &h->lock, &ts);
+        if (wr != 0) break;
+    }
+    if (h->got_reply) {
+        size_t copy = h->reply_len < rx_cap ? h->reply_len : rx_cap;
+        memcpy(rx_out, h->reply_buf, copy);
+        ret = (int32_t)copy;
+    }
+    h->waiting_reply = false;
+    pthread_mutex_unlock(&h->lock);
+    return ret;
+}
+
+void detent_macos_hid_close(void *handle) {
+    DetentHidHandle *h = (DetentHidHandle *)handle;
+    if (!h) return;
+    pthread_mutex_lock(&h->lock);
+    h->closing = true;
+    CFRunLoopRef rl = h->runloop;
+    pthread_cond_broadcast(&h->cond);
+    pthread_mutex_unlock(&h->lock);
+
+    if (rl) {
+        CFRunLoopStop(rl);
+    }
+    pthread_join(h->thread, NULL);
+
+    if (h->device) {
+        IOHIDDeviceClose(h->device, kIOHIDOptionsTypeNone);
+        CFRelease(h->device);
+    }
+    if (h->mgr) {
+        IOHIDManagerClose(h->mgr, kIOHIDOptionsTypeNone);
+        CFRelease(h->mgr);
+    }
+    pthread_mutex_destroy(&h->lock);
+    pthread_cond_destroy(&h->cond);
+    free(h);
+}
+
+// ============================================================================
+// Native macOS Event Injection
+// ============================================================================
+
+void detent_macos_emit_scroll(double dx, double dy, double cx, double cy, bool natural) {
+    int64_t px_x = (int64_t)llround(dx);
+    int64_t px_y = (int64_t)llround(dy);
+    if (px_x == 0 && px_y == 0) return;
+
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGEventSetType(ev, kCGEventScrollWheel);
+    CGEventSetLocation(ev, CGPointMake(cx, cy));
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(ev, (CGEventField)137, natural ? 1 : 0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, line_delta_from_px(dy));
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, px_y);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, dy / 10.0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2, line_delta_from_px(dx));
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, px_x);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, dx / 10.0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, 0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase, 0);
+    CGEventPost(kCGSessionEventTap, ev);
+    CFRelease(ev);
+}
+
+void detent_macos_emit_swipe(double dx, int64_t phase, double cx, double cy) {
+    int64_t px_x = (int64_t)llround(dx);
+    CGPoint loc = CGPointMake(cx, cy);
+
+    // 1. Continuous trackpad-phased ScrollWheel event
+    CGEventRef scroll = CGEventCreate(NULL);
+    if (scroll) {
+        CGEventSetType(scroll, kCGEventScrollWheel);
+        CGEventSetLocation(scroll, loc);
+        CGEventSetIntegerValueField(scroll, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventIsContinuous, 1);
+        CGEventSetIntegerValueField(scroll, (CGEventField)137, 1);
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventDeltaAxis1, 0);
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventPointDeltaAxis1, 0);
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventDeltaAxis2, line_delta_from_px(dx));
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventPointDeltaAxis2, px_x);
+        CGEventSetDoubleValueField(scroll, kCGScrollWheelEventFixedPtDeltaAxis2, dx / 10.0);
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventScrollPhase, phase);
+        CGEventSetIntegerValueField(scroll, kCGScrollWheelEventMomentumPhase, 0);
+        CGEventPost(kCGSessionEventTap, scroll);
+        CFRelease(scroll);
+    }
+
+    // 2. Paired FluidTouchGesture (NSEventTypeGesture = 29, subtype 6 = horizontal swipe)
+    CGEventRef gesture = CGEventCreate(NULL);
+    if (gesture) {
+        CGEventSetType(gesture, (CGEventType)29);
+        CGEventSetLocation(gesture, loc);
+        CGEventSetIntegerValueField(gesture, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+        CGEventSetIntegerValueField(gesture, (CGEventField)110, 6);
+        CGEventSetDoubleValueField(gesture, (CGEventField)118, dx);
+        CGEventSetDoubleValueField(gesture, (CGEventField)119, 0.0);
+        CGEventSetIntegerValueField(gesture, (CGEventField)132, phase);
+        CGEventPost(kCGSessionEventTap, gesture);
+        CFRelease(gesture);
+    }
+}
+
+void detent_macos_emit_pinch(double magnification, int64_t phase, double cx, double cy) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGEventSetType(ev, (CGEventType)29); // NSEventTypeGesture
+    CGEventSetLocation(ev, CGPointMake(cx, cy));
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+    CGEventSetIntegerValueField(ev, (CGEventField)110, 8); // kIOHIDEventTypeZoom / Magnify
+    CGEventSetDoubleValueField(ev, (CGEventField)113, magnification);
+    CGEventSetIntegerValueField(ev, (CGEventField)132, phase);
+    CGEventPost(kCGSessionEventTap, ev);
+    CFRelease(ev);
+}
+
+// ============================================================================
+// Daemon Controller (CGEventTap + CVDisplayLink + NSWorkspace + Minimal Tray)
+// ============================================================================
+
+@interface DetentAppController : NSObject {
+@public
+    DetentCallbacks _cbs;
+    void *_ctx;
+    CFMachPortRef _tap;
+    CFRunLoopSourceRef _tapSource;
+    CVDisplayLinkRef _displayLink;
+    uint64_t _lastTickMs;
+    BOOL _pointerEnabled;
+    BOOL _middleDragging;
+    BOOL _showTray;
+    BOOL _paused;
+    NSStatusItem *_statusItem;
+    NSMenuItem *_deviceMenuItem;
+    NSMenuItem *_appMenuItem;
+    NSMenuItem *_pauseMenuItem;
+    NSTimer *_trustTimer;
+}
+- (void)startWithPrompt:(BOOL)prompt;
+- (void)ensureDisplayLinkRunning;
+- (void)stopDisplayLink;
+- (void)updateTrayDevice:(NSString *)devLine app:(NSString *)appLine paused:(BOOL)paused;
+- (void)shutdown;
+@end
+
+static DetentAppController *g_controller = nil;
+
+static uint32_t mods_from_flags(CGEventFlags flags) {
+    uint32_t m = 0;
+    if (flags & kCGEventFlagMaskCommand)   m |= MOD_CMD;
+    if (flags & kCGEventFlagMaskControl)   m |= MOD_CTRL;
+    if (flags & kCGEventFlagMaskShift)     m |= MOD_SHIFT;
+    if (flags & kCGEventFlagMaskAlternate) m |= MOD_ALT;
+    return m;
+}
+
+static void resolve_app_for_event(CGEventRef event, int32_t *pid_out,
+                                  char *bundle_buf, size_t bundle_cap,
+                                  char *name_buf, size_t name_cap) {
+    bundle_buf[0] = '\0';
+    name_buf[0] = '\0';
+    pid_t pid = (pid_t)CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID);
+    NSRunningApplication *app = nil;
+    if (pid > 0) {
+        app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    }
+    if (!app) {
+        app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (app) pid = app.processIdentifier;
+    }
+    *pid_out = (int32_t)pid;
+    if (app.bundleIdentifier) {
+        strlcpy(bundle_buf, app.bundleIdentifier.UTF8String, bundle_cap);
+    }
+    if (app.localizedName) {
+        strlcpy(name_buf, app.localizedName.UTF8String, name_cap);
+    }
+}
+
+static CVReturn display_link_cb(CVDisplayLinkRef dl, const CVTimeStamp *inNow,
+                                const CVTimeStamp *inOutputTime, CVOptionFlags flagsIn,
+                                CVOptionFlags *flagsOut, void *ctx) {
+    (void)dl; (void)inNow; (void)inOutputTime; (void)flagsIn; (void)flagsOut;
+    DetentAppController *ctrl = (__bridge DetentAppController *)ctx;
+    if (!ctrl || !ctrl->_cbs.on_tick) return kCVReturnSuccess;
+
+    uint64_t now = detent_now_ms();
+    double dt = 8.33;
+    if (ctrl->_lastTickMs > 0 && now > ctrl->_lastTickMs) {
+        dt = (double)(now - ctrl->_lastTickMs);
+        if (dt > 50.0) dt = 50.0;
+    }
+    ctrl->_lastTickMs = now;
+
+    bool keep = ctrl->_cbs.on_tick(ctrl->_ctx, dt, now);
+    if (!keep) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [ctrl stopDisplayLink];
+        });
+    }
+    return kCVReturnSuccess;
+}
+
+static CGEventRef detent_tap_cb(CGEventTapProxy proxy, CGEventType type,
+                                CGEventRef event, void *refcon) {
+    (void)proxy;
+    DetentAppController *ctrl = (__bridge DetentAppController *)refcon;
+    if (!ctrl) return event;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (ctrl->_tap) CGEventTapEnable(ctrl->_tap, true);
+        return event;
+    }
+
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == DETENT_MAGIC_TAG) {
+        return event;
+    }
+
+    int32_t pid = 0;
+    char bundle[160];
+    char name[128];
+    CGPoint loc = CGEventGetLocation(event);
+    uint64_t now = detent_now_ms();
+    bool needs_tick = false;
+
+    if (type == kCGEventScrollWheel) {
+        // Leave genuine trackpad / already-phased gestures untouched
+        if (CGEventGetIntegerValueField(event, kCGScrollWheelEventScrollPhase) != 0 ||
+            CGEventGetIntegerValueField(event, kCGScrollWheelEventMomentumPhase) != 0) {
+            return event;
+        }
+        double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1);
+        double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2);
+        if (dy == 0.0 && dx == 0.0) {
+            dy = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) * 10.0;
+            dx = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) * 10.0;
+        }
+        bool hi_res = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
+        uint32_t mods = mods_from_flags(CGEventGetFlags(event));
+        resolve_app_for_event(event, &pid, bundle, sizeof(bundle), name, sizeof(name));
+
+        if (ctrl->_cbs.on_wheel) {
+            bool consume = ctrl->_cbs.on_wheel(ctrl->_ctx, dx, dy, hi_res, mods,
+                                               pid, bundle, name, loc.x, loc.y, now, &needs_tick);
+            if (needs_tick) [ctrl ensureDisplayLinkRunning];
+            if (consume) return NULL;
+        }
+        return event;
+    }
+
+    if (type == kCGEventOtherMouseDown || type == kCGEventOtherMouseUp) {
+        int64_t btn = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
+        if (btn == 2 && ctrl->_cbs.on_middle_button) {
+            bool pressed = (type == kCGEventOtherMouseDown);
+            resolve_app_for_event(event, &pid, bundle, sizeof(bundle), name, sizeof(name));
+            bool consume = ctrl->_cbs.on_middle_button(ctrl->_ctx, pressed, pid, bundle, name,
+                                                       loc.x, loc.y, now, &needs_tick);
+            ctrl->_middleDragging = pressed && consume;
+            if (needs_tick) [ctrl ensureDisplayLinkRunning];
+            if (consume) return NULL;
+        }
+        return event;
+    }
+
+    if (type == kCGEventOtherMouseDragged && ctrl->_middleDragging && ctrl->_cbs.on_pointer_move) {
+        double dx = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+        double dy = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+        resolve_app_for_event(event, &pid, bundle, sizeof(bundle), name, sizeof(name));
+        bool consume = ctrl->_cbs.on_pointer_move(ctrl->_ctx, dx, dy, pid, bundle, name,
+                                                  loc.x, loc.y, now, &needs_tick);
+        if (needs_tick) [ctrl ensureDisplayLinkRunning];
+        if (consume) return NULL;
+        return event;
+    }
+
+    if (type == kCGEventMouseMoved && ctrl->_pointerEnabled && ctrl->_cbs.on_pointer_move) {
+        double dx = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
+        double dy = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
+        if (dx != 0.0 || dy != 0.0) {
+            resolve_app_for_event(event, &pid, bundle, sizeof(bundle), name, sizeof(name));
+            ctrl->_cbs.on_pointer_move(ctrl->_ctx, dx, dy, pid, bundle, name,
+                                       loc.x, loc.y, now, &needs_tick);
+        }
+    }
+
+    return event;
+}
+
+static NSImage *make_tray_icon(BOOL paused) {
+    NSSize sz = NSMakeSize(16, 16);
+    NSImage *img = [[NSImage alloc] initWithSize:sz];
+    [img lockFocus];
+    [[NSColor labelColor] setStroke];
+    NSBezierPath *body = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(4.2, 1.8, 7.6, 12.4)
+                                                         xRadius:3.8
+                                                         yRadius:3.8];
+    [body setLineWidth:1.35];
+    [body stroke];
+
+    if (!paused) {
+        NSBezierPath *wheel = [NSBezierPath bezierPath];
+        [wheel moveToPoint:NSMakePoint(8.0, 11.4)];
+        [wheel lineToPoint:NSMakePoint(8.0, 8.2)];
+        [wheel setLineWidth:1.7];
+        [wheel setLineCapStyle:NSLineCapStyleRound];
+        [wheel stroke];
+    } else {
+        NSBezierPath *slash = [NSBezierPath bezierPath];
+        [slash moveToPoint:NSMakePoint(2.5, 2.5)];
+        [slash lineToPoint:NSMakePoint(13.5, 13.5)];
+        [slash setLineWidth:1.35];
+        [slash stroke];
+    }
+    [img unlockFocus];
+    [img setTemplate:YES];
+    return img;
+}
+
+@implementation DetentAppController
+
+- (void)setupTray {
+    if (!_showTray) return;
+    _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    _statusItem.button.image = make_tray_icon(NO);
+    _statusItem.button.toolTip = @"detent — mouse daemon active";
+
+    NSMenu *menu = [[NSMenu alloc] init];
+    _deviceMenuItem = [[NSMenuItem alloc] initWithTitle:@"detent · Active" action:nil keyEquivalent:@""];
+    _deviceMenuItem.enabled = NO;
+    [menu addItem:_deviceMenuItem];
+
+    _appMenuItem = [[NSMenuItem alloc] initWithTitle:@"Configured via ~/.config/detent/config.toml" action:nil keyEquivalent:@""];
+    _appMenuItem.enabled = NO;
+    [menu addItem:_appMenuItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    _pauseMenuItem = [[NSMenuItem alloc] initWithTitle:@"Pause detent" action:@selector(onPauseClick:) keyEquivalent:@""];
+    _pauseMenuItem.target = self;
+    [menu addItem:_pauseMenuItem];
+
+    NSMenuItem *reloadItem = [[NSMenuItem alloc] initWithTitle:@"Reload config.toml" action:@selector(onReloadClick:) keyEquivalent:@""];
+    reloadItem.target = self;
+    [menu addItem:reloadItem];
+
+    NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Reveal config folder…" action:@selector(onOpenConfigClick:) keyEquivalent:@""];
+    openItem.target = self;
+    [menu addItem:openItem];
+
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit detent" action:@selector(onQuitClick:) keyEquivalent:@"q"];
+    quitItem.target = self;
+    [menu addItem:quitItem];
+
+    _statusItem.menu = menu;
+}
+
+- (void)onPauseClick:(id)sender {
+    (void)sender;
+    if (_cbs.on_tray_toggle_pause) {
+        bool now_paused = _cbs.on_tray_toggle_pause(_ctx);
+        [self updateTrayDevice:nil app:nil paused:now_paused ? YES : NO];
+    }
+}
+
+- (void)onReloadClick:(id)sender {
+    (void)sender;
+    if (_cbs.on_tray_reload) _cbs.on_tray_reload(_ctx);
+}
+
+- (void)onOpenConfigClick:(id)sender {
+    (void)sender;
+    if (_cbs.on_tray_open_config) _cbs.on_tray_open_config(_ctx);
+}
+
+- (void)onQuitClick:(id)sender {
+    (void)sender;
+    if (_cbs.on_tray_quit) _cbs.on_tray_quit(_ctx);
+    [self shutdown];
+}
+
+- (void)onSystemWake:(NSNotification *)note {
+    (void)note;
+    if (_cbs.on_wake) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            self->_cbs.on_wake(self->_ctx);
+        });
+    }
+}
+
+- (void)installEventTap {
+    if (_tap) return;
+    CGEventMask mask = CGEventMaskBit(kCGEventScrollWheel)
+                     | CGEventMaskBit(kCGEventOtherMouseDown)
+                     | CGEventMaskBit(kCGEventOtherMouseUp)
+                     | CGEventMaskBit(kCGEventOtherMouseDragged)
+                     | CGEventMaskBit(kCGEventMouseMoved);
+
+    CFMachPortRef tap = CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault,
+        mask,
+        detent_tap_cb,
+        (__bridge void *)self
+    );
+    if (!tap) return;
+    _tap = tap;
+    _tapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    CFRunLoopAddSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+}
+
+- (void)setupDisplayLink {
+    if (_displayLink) return;
+    if (CVDisplayLinkCreateWithActiveCGDisplays(&_displayLink) == kCVReturnSuccess && _displayLink) {
+        CVDisplayLinkSetOutputCallback(_displayLink, display_link_cb, (__bridge void *)self);
+    }
+}
+
+- (void)ensureDisplayLinkRunning {
+    if (!_displayLink) [self setupDisplayLink];
+    if (_displayLink && !CVDisplayLinkIsRunning(_displayLink)) {
+        _lastTickMs = detent_now_ms();
+        CVDisplayLinkStart(_displayLink);
+    }
+}
+
+- (void)stopDisplayLink {
+    if (_displayLink && CVDisplayLinkIsRunning(_displayLink)) {
+        CVDisplayLinkStop(_displayLink);
+    }
+}
+
+- (void)startWithPrompt:(BOOL)prompt {
+    [self setupTray];
+    [self setupDisplayLink];
+
+    NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+    [wnc addObserver:self selector:@selector(onSystemWake:) name:NSWorkspaceDidWakeNotification object:nil];
+
+    if (AXIsProcessTrusted()) {
+        [self installEventTap];
+    } else {
+        if (prompt) {
+            detent_macos_ax_trusted(true);
+        }
+        __weak typeof(self) weakSelf = self;
+        _trustTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+            DetentAppController *s = weakSelf;
+            if (!s) { [timer invalidate]; return; }
+            if (AXIsProcessTrusted()) {
+                [timer invalidate];
+                s->_trustTimer = nil;
+                [s installEventTap];
+            }
+        }];
+    }
+}
+
+- (void)updateTrayDevice:(NSString *)devLine app:(NSString *)appLine paused:(BOOL)paused {
+    _paused = paused;
+    if (!_statusItem) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self->_statusItem.button.image = make_tray_icon(paused);
+        if (devLine) self->_deviceMenuItem.title = devLine;
+        if (appLine) self->_appMenuItem.title = appLine;
+        self->_pauseMenuItem.title = paused ? @"Resume detent" : @"Pause detent";
+    });
+}
+
+- (void)shutdown {
+    [self stopDisplayLink];
+    if (_displayLink) {
+        CVDisplayLinkRelease(_displayLink);
+        _displayLink = NULL;
+    }
+    if (_trustTimer) {
+        [_trustTimer invalidate];
+        _trustTimer = nil;
+    }
+    if (_tap) {
+        CGEventTapEnable(_tap, false);
+        if (_tapSource) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
+            CFRelease(_tapSource);
+            _tapSource = NULL;
+        }
+        CFRelease(_tap);
+        _tap = NULL;
+    }
+    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:self];
+    [NSApp stop:nil];
+    NSEvent *wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                         location:NSZeroPoint
+                                    modifierFlags:0
+                                        timestamp:0
+                                     windowNumber:0
+                                          context:nil
+                                          subtype:0
+                                            data1:0
+                                            data2:0];
+    [NSApp postEvent:wakeup atStart:YES];
+}
+
+@end
+
+void detent_macos_set_pointer_enabled(bool enabled) {
+    if (g_controller) {
+        g_controller->_pointerEnabled = enabled ? YES : NO;
+    }
+}
+
+void detent_macos_request_tick_start(void) {
+    if (g_controller) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [g_controller ensureDisplayLinkRunning];
+        });
+    }
+}
+
+void detent_macos_tray_update(const char *device_line, const char *app_line, bool paused) {
+    if (!g_controller) return;
+    NSString *d = device_line ? [NSString stringWithUTF8String:device_line] : nil;
+    NSString *a = app_line ? [NSString stringWithUTF8String:app_line] : nil;
+    [g_controller updateTrayDevice:d app:a paused:paused ? YES : NO];
+}
+
+void detent_macos_stop_loop(void) {
+    if (g_controller) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [g_controller shutdown];
+        });
+    }
+}
+
+int32_t detent_macos_run_loop(const DetentCallbacks *cbs, void *ctx, bool show_tray, bool prompt_ax) {
+    if (!cbs) return -1;
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        DetentAppController *ctrl = [[DetentAppController alloc] init];
+        ctrl->_cbs = *cbs;
+        ctrl->_ctx = ctx;
+        ctrl->_showTray = show_tray ? YES : NO;
+        g_controller = ctrl;
+
+        [ctrl startWithPrompt:prompt_ax ? YES : NO];
+        [app run];
+
+        g_controller = nil;
+    }
+    return 0;
+}

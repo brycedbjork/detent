@@ -1,0 +1,81 @@
+# detent preset: Logitech MX Master 3S for infinite canvases + native Messages/Mail swipes
+# Copy to ~/.config/detent/config.toml (or run `detent init --preset mx-master-3s-canvas`)
+version = 1
+
+[device]
+# Explicitly matches MX Master 3S so Bolt keyboards (e.g. MX Mechanical Mini) are never touched.
+match_product = "MX Master 3S"
+wheel_mode = "free_spin"   # free_spin | ratchet | smartshift
+smartshift_threshold = 4
+torque = 50
+hi_res_wheel = true        # HID++ 0x2121 (8x wheel density)
+divert_thumb = true        # HID++ 0x2150 (raw optical thumb counts handled in Rust)
+rearm_on_wake = true       # Re-apply volatile HID++ settings after sleep/reconnect
+
+[vertical]
+enabled = true
+base_speed = 2.0           # Calibrated for 8x hi-res density
+acceleration = 26.0        # Fine control on gentle rolls, brisk travel on flicks
+glide_ms = 190             # Smooth ~190ms decay with crisp stop
+brake = 1.0                # Immediate deceleration when wheel stops
+invert = false
+shift_boost = 3.16         # Holding Shift multiplies scroll delta by 3.16x
+
+[thumb]
+mode = "smooth_pan"        # smooth_pan | trackpad_swipe | disabled
+speed = 1.0                # Calibrated 1.0x optical horizontal pan
+acceleration = 1.0
+invert = true              # Natural horizontal direction on MX Master 3S
+swipe_idle_ms = 140        # Idle timeout for trackpad_swipe phase ending
+
+[zoom]
+# Completely decoupled from [vertical] — tune pinch speed independently.
+enabled = true
+modifier = "primary"       # Cmd on macOS, Ctrl on Linux & Windows
+gain = 1.45
+acceleration = 1.35
+invert = false
+end_delay_ms = 110
+shift_boost = 3.16         # Holding Cmd+Shift+Scroll zooms 3.16x faster
+
+[middle_pan]
+# Hold middle button (wheel click) and drag to pan with smooth inertia.
+enabled = true
+inertia = true
+gain = 1.0
+invert = false
+decay_ms = 220
+
+[pointer]
+# Optional cross-OS pointer acceleration curve (off by default to keep OS native feel).
+enabled = false
+speed = 1.0
+acceleration = 0.6875
+
+[[apps]]
+name = "Ponzu"
+match = ["com.ponzu.Ponzu", "ponzu", "Ponzu.exe"]
+thumb_mode = "smooth_pan"
+thumb_speed = 1.15
+zoom_gain = 1.55
+
+[[apps]]
+name = "Figma"
+match = ["com.figma.Desktop", "figma-linux", "Figma.exe"]
+thumb_mode = "smooth_pan"
+thumb_speed = 1.15
+zoom_gain = 1.50
+
+[[apps]]
+name = "Apple Messages"
+match = ["com.apple.MobileSMS"]
+thumb_mode = "trackpad_swipe"
+thumb_speed = 1.0
+swipe_idle_ms = 140
+
+[[apps]]
+name = "Apple Mail"
+match = ["com.apple.mail"]
+thumb_mode = "trackpad_swipe"
+thumb_speed = 0.9
+swipe_idle_ms = 140
