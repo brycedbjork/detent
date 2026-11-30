@@ -576,22 +576,20 @@ static void post_dock_swipe_pair(int32_t axis, double delta, double origin_offse
     CFRelease(e29);
 }
 
-void detent_macos_emit_dock_swipe(int32_t axis, double delta, double origin_offset,
-                                  int64_t phase, bool natural) {
-    if (phase == 1) {
-        g_dock_swipe_seq += 1;
+static void post_ctrl_arrow_key(CGKeyCode keycode) {
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, keycode, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, keycode, false);
+    if (down) {
+        CGEventSetFlags(down, kCGEventFlagMaskControl);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+        CGEventPost(kCGSessionEventTap, down);
+        CFRelease(down);
     }
-    post_dock_swipe_pair(axis, delta, origin_offset, phase, natural);
-
-    // Safety resend of Ended/Cancelled after 180ms if Dock missed the end frame under load
-    if (phase == 4 || phase == 8) {
-        uint64_t seq = g_dock_swipe_seq;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)),
-                       dispatch_get_main_queue(), ^{
-            if (g_dock_swipe_seq == seq) {
-                post_dock_swipe_pair(axis, delta, origin_offset, phase, natural);
-            }
-        });
+    if (up) {
+        CGEventSetFlags(up, kCGEventFlagMaskControl);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+        CGEventPost(kCGSessionEventTap, up);
+        CFRelease(up);
     }
 }
 
@@ -614,6 +612,59 @@ void detent_macos_trigger_system_gesture(int32_t action) {
     }
     if (notif) {
         s_fn(notif, NULL);
+    }
+}
+
+void detent_macos_emit_dock_swipe(int32_t axis, double delta, double origin_offset,
+                                  int64_t phase, bool natural) {
+    // macOS 27+ ignores legacy CGEventField DockSwipe pairs; dispatch clean native CoreDock / Spaces actions.
+    static BOOL s_is_macos27_plus = NO;
+    static dispatch_once_t osOnce;
+    dispatch_once(&osOnce, ^{
+        NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
+        s_is_macos27_plus = (v.majorVersion >= 27);
+    });
+
+    if (s_is_macos27_plus) {
+        static BOOL s_fired_for_gesture = NO;
+        if (phase == 1) {
+            s_fired_for_gesture = NO;
+        }
+        if (!s_fired_for_gesture && (fabs(origin_offset) >= 0.055 || phase == 4)) {
+            if (phase == 8 || fabs(origin_offset) < 0.02) {
+                s_fired_for_gesture = NO;
+                return;
+            }
+            s_fired_for_gesture = YES;
+            double dir = natural ? origin_offset : -origin_offset;
+            if (axis == 2) {
+                // Vertical: drag up (negative dy -> dir < 0) = Mission Control; drag down = App Expose
+                detent_macos_trigger_system_gesture(dir < 0.0 ? 1 : 2);
+            } else {
+                // Horizontal: drag left (dir > 0) = next Space right (Ctrl+Right); drag right = Ctrl+Left
+                post_ctrl_arrow_key(dir > 0.0 ? (CGKeyCode)124 : (CGKeyCode)123);
+            }
+        }
+        if (phase == 4 || phase == 8) {
+            s_fired_for_gesture = NO;
+        }
+        return;
+    }
+
+    if (phase == 1) {
+        g_dock_swipe_seq += 1;
+    }
+    post_dock_swipe_pair(axis, delta, origin_offset, phase, natural);
+
+    // Safety resend of Ended/Cancelled after 180ms if Dock missed the end frame under load
+    if (phase == 4 || phase == 8) {
+        uint64_t seq = g_dock_swipe_seq;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            if (g_dock_swipe_seq == seq) {
+                post_dock_swipe_pair(axis, delta, origin_offset, phase, natural);
+            }
+        });
     }
 }
 
