@@ -139,6 +139,8 @@ enum Commands {
         #[arg(value_enum)]
         mode: ClutchArg,
     },
+    /// Reset volatile Logitech HID++ modes (8x hi-res & diverted thumb) back to native OS defaults
+    Release,
     /// Roll back config.toml to the previous snapshot and hot-reload the running daemon
     Rollback,
     /// List available config rollback snapshots
@@ -534,6 +536,18 @@ fn main() -> Result<()> {
                         .unwrap_or_else(|| "none detected".into())
                 );
             }
+        }
+
+        Commands::Release => {
+            let (mut cfg, _) = store.load_or_default()?;
+            cfg.device.hi_res_wheel = false;
+            cfg.device.divert_thumb = false;
+            cfg.device.wheel_mode = WheelMode::Ratchet;
+            let dev = detent_platform::apply_hardware_config(&cfg)?;
+            println!(
+                "Released volatile HID++ modes to native OS defaults (device: {})",
+                dev.map(|d| d.name).unwrap_or_else(|| "none awake".into())
+            );
         }
 
         Commands::Rollback => {

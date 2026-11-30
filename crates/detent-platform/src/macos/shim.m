@@ -4,6 +4,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <pthread.h>
+#import <signal.h>
 #import <mach/mach_time.h>
 #import <math.h>
 #import <stdint.h>
@@ -981,9 +982,21 @@ int32_t detent_macos_run_loop(const DetentCallbacks *cbs, void *ctx, bool show_t
         ctrl->_showTray = show_tray ? YES : NO;
         g_controller = ctrl;
 
+        // Trap SIGTERM & SIGINT so `launchctl bootout` runs clean shutdown & releases HID++ 8x/divert mode
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+        dispatch_source_t sigterm = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigterm, ^{ [ctrl shutdown]; });
+        dispatch_resume(sigterm);
+        dispatch_source_t sigint = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(sigint, ^{ [ctrl shutdown]; });
+        dispatch_resume(sigint);
+
         [ctrl startWithPrompt:prompt_ax ? YES : NO];
         [app run];
 
+        dispatch_source_cancel(sigterm);
+        dispatch_source_cancel(sigint);
         g_controller = nil;
     }
     return 0;
