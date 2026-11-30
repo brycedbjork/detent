@@ -37,6 +37,7 @@ struct Cli {
 #[derive(Copy, Clone, ValueEnum)]
 enum PresetArg {
     /// Calibrated Logitech MX Master 3S preset for infinite canvases + Messages/Mail swipe-to-reply
+    #[value(name = "mx-master-3s-canvas", alias = "mx-master3s-canvas")]
     MxMaster3sCanvas,
     /// Universal smooth-scroll & decoupled zoom starter for any mouse
     Default,
