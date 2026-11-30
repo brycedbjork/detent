@@ -39,5 +39,12 @@ PLIST
 
 UID_NUM="$(id -u)"
 launchctl bootout "gui/$UID_NUM/dev.detent.daemon" 2>/dev/null || true
+# Wait briefly for launchd to finish tearing down any previous instance
+for _ in 1 2 3 4 5; do
+  if ! launchctl print "gui/$UID_NUM/dev.detent.daemon" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.3
+done
 launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
 echo "Loaded LaunchAgent: $PLIST_PATH"

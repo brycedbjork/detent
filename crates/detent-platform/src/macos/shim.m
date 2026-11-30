@@ -650,13 +650,19 @@ static CGEventRef detent_tap_cb(CGEventTapProxy proxy, CGEventType type,
             CGEventGetIntegerValueField(event, kCGScrollWheelEventMomentumPhase) != 0) {
             return event;
         }
-        double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1);
-        double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2);
+        // Use FixedPtDeltaAxis1/2 (1/10th pixel = un-inflated sub-line ticks: ~0.1 per 8x micro-tick, ~1.0 per detent)
+        double dy = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis1);
+        double dx = CGEventGetDoubleValueField(event, kCGScrollWheelEventFixedPtDeltaAxis2);
         if (dy == 0.0 && dx == 0.0) {
-            dy = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1) * 10.0;
-            dx = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2) * 10.0;
+            dy = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis1) / 10.0;
+            dx = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventPointDeltaAxis2) / 10.0;
         }
-        bool hi_res = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
+        if (dy == 0.0 && dx == 0.0) {
+            dy = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
+            dx = (double)CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
+        }
+        bool hi_res = (fabs(dy) > 0.0 && fabs(dy) < 0.9)
+                   || CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
         uint32_t mods = mods_from_flags(CGEventGetFlags(event));
         resolve_app_for_event(event, &pid, bundle, sizeof(bundle), name, sizeof(name));
 

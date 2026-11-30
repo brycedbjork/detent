@@ -39,15 +39,16 @@ impl VerticalIntegrator {
             self.remaining = 0.0;
         }
 
-        // Normalize 8x hi-res ticks against standard wheel steps.
-        let base_unit = if hi_res { 1.0 } else { 6.0 };
-        // Smooth concave acceleration curve: gentle slow precision, brisk flick speed.
-        let accel_norm = (self.smoothed_rate_hz / 28.0).clamp(0.0, 6.0);
-        let accel_mult = 1.0 + (cfg.acceleration / 20.0) * accel_norm.powf(1.25);
+        // Normalize tick delta (in line-equivalent units: ~0.1 per 8x micro-tick, ~1.0 per standard click).
+        let base_unit = if hi_res { 4.5 } else { 5.5 };
+        // Smooth bounded acceleration curve: gentle slow precision, brisk flick speed without runaway spikes.
+        let accel_norm = (self.smoothed_rate_hz / 45.0).clamp(0.0, 2.5);
+        let accel_mult = (1.0 + (cfg.acceleration / 32.0) * accel_norm.powf(1.15)).clamp(1.0, 2.8);
         let shift_mult = if shift_held { cfg.shift_boost } else { 1.0 };
 
-        let impulse = directed * base_unit * cfg.base_speed * accel_mult * shift_mult;
-        self.remaining += impulse;
+        let impulse = (directed * base_unit * cfg.base_speed * accel_mult * shift_mult)
+            .clamp(-420.0 * shift_mult, 420.0 * shift_mult);
+        self.remaining = (self.remaining + impulse).clamp(-1400.0, 1400.0);
         self.natural = cfg.invert;
     }
 
@@ -179,12 +180,14 @@ impl ZoomIntegrator {
             self.remaining = 0.0;
         }
 
-        let unit = if hi_res { 0.011 } else { 0.055 };
-        let accel =
-            1.0 + ((cfg.acceleration - 1.0).max(0.0) * (self.smoothed_rate_hz / 40.0).min(3.0));
+        let unit = if hi_res { 0.032 } else { 0.045 };
+        let accel = (1.0
+            + ((cfg.acceleration - 1.0).max(0.0) * (self.smoothed_rate_hz / 50.0).min(2.0)))
+        .clamp(1.0, 2.2);
         let shift_mult = if shift_held { cfg.shift_boost } else { 1.0 };
 
-        self.remaining += directed * unit * cfg.gain * accel * shift_mult;
+        let impulse = (directed * unit * cfg.gain * accel * shift_mult).clamp(-0.6, 0.6);
+        self.remaining = (self.remaining + impulse).clamp(-1.5, 1.5);
     }
 
     pub fn step(&mut self, dt_ms: f64) -> Option<f64> {
