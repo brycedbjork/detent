@@ -607,10 +607,17 @@ fn main() -> Result<()> {
                         .or_else(|| std::env::var_os("USERPROFILE"))
                         .map(PathBuf::from)
                         .context("could not determine HOME directory")?;
-                    vec![
+                    let mut paths = vec![
                         home.join(".agents/skills/detent/SKILL.md"),
                         home.join(".claude/skills/detent/SKILL.md"),
-                    ]
+                    ];
+                    let ponzu_agy_skills = home.join(
+                        "Library/Application Support/Ponzu/agents/antigravity/.agents/skills",
+                    );
+                    if ponzu_agy_skills.is_dir() {
+                        paths.push(ponzu_agy_skills.join("detent/SKILL.md"));
+                    }
+                    paths
                 };
                 for path in targets {
                     if let Some(parent) = path.parent() {

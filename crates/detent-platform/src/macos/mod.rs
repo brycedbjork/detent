@@ -69,6 +69,7 @@ struct DetentCallbacks {
         needs_tick_out: *mut bool,
     ) -> bool,
     on_tick: extern "C" fn(ctx: *mut c_void, dt_ms: f64, ts_ms: u64) -> bool,
+    on_tap_ready: extern "C" fn(ctx: *mut c_void),
     on_wake: extern "C" fn(ctx: *mut c_void),
     on_tray_toggle_pause: extern "C" fn(ctx: *mut c_void) -> bool,
     on_tray_reload: extern "C" fn(ctx: *mut c_void),
@@ -102,6 +103,15 @@ unsafe extern "C" {
     fn detent_macos_emit_scroll(dx: f64, dy: f64, cx: f64, cy: f64, natural: bool);
     fn detent_macos_emit_swipe(dx: f64, phase: i64, cx: f64, cy: f64);
     fn detent_macos_emit_pinch(magnification: f64, phase: i64, cx: f64, cy: f64);
+    fn detent_macos_current_cursor_and_app(
+        cx_out: *mut f64,
+        cy_out: *mut f64,
+        pid_out: *mut i32,
+        bundle_buf: *mut c_char,
+        bundle_cap: usize,
+        name_buf: *mut c_char,
+        name_cap: usize,
+    );
     fn detent_macos_set_pointer_enabled(enabled: bool);
     fn detent_macos_request_tick_start();
     fn detent_macos_tray_update(device_line: *const c_char, app_line: *const c_char, paused: bool);
@@ -484,9 +494,30 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+            let mut cx = 0.0f64;
+            let mut cy = 0.0f64;
+            let mut pid = 0i32;
+            let mut bundle_buf = [0 as c_char; 160];
+            let mut name_buf = [0 as c_char; 128];
+            unsafe {
+                detent_macos_current_cursor_and_app(
+                    &mut cx,
+                    &mut cy,
+                    &mut pid,
+                    bundle_buf.as_mut_ptr(),
+                    bundle_buf.len(),
+                    name_buf.as_mut_ptr(),
+                    name_buf.len(),
+                );
+            }
+            let app = AppContext {
+                bundle_id: cstr_to_opt(bundle_buf.as_ptr()),
+                process_name: cstr_to_opt(name_buf.as_ptr()),
+                window_class: None,
+                pid: pid.max(0) as u32,
+            };
             let (actions, needs_tick) = {
                 let mut eng = dctx.engine.lock().unwrap();
-                let app = eng.last_app().clone();
                 let acts = eng.handle_input(InputEvent::Wheel {
                     source: WheelSource::ThumbWheel,
                     delta_x: delta as f64,
@@ -494,7 +525,7 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
                     hi_res: true,
                     modifiers: Modifiers::default(),
                     app,
-                    cursor: (0.0, 0.0),
+                    cursor: (cx, cy),
                     timestamp_ms: now_ms,
                 });
                 (acts, eng.needs_tick())
@@ -671,6 +702,14 @@ extern "C" fn on_tick_cb(ctx: *mut c_void, dt_ms: f64, ts_ms: u64) -> bool {
     keep
 }
 
+extern "C" fn on_tap_ready_cb(ctx: *mut c_void) {
+    let dctx = unsafe { &*(ctx as *const MacDaemonContext) };
+    info!("CGEventTap active — configuring Logitech HID++ hardware");
+    if !dctx.dry_run {
+        dctx.init_or_rearm_hid();
+    }
+}
+
 extern "C" fn on_wake_cb(ctx: *mut c_void) {
     let dctx = unsafe { &*(ctx as *const MacDaemonContext) };
     info!("macOS wake detected — re-applying volatile HID++ settings");
@@ -734,9 +773,6 @@ pub fn run_daemon(
         detent_macos_set_pointer_enabled(ptr_enabled);
         if let Some(ref h) = dctx.hid {
             h.set_notify(Some(hid_notify_trampoline), ctx_ptr as *mut c_void);
-            if !opts.dry_run {
-                dctx.init_or_rearm_hid();
-            }
         }
     }
 
@@ -745,6 +781,7 @@ pub fn run_daemon(
         on_middle_button: on_middle_button_cb,
         on_pointer_move: on_pointer_move_cb,
         on_tick: on_tick_cb,
+        on_tap_ready: on_tap_ready_cb,
         on_wake: on_wake_cb,
         on_tray_toggle_pause: on_tray_toggle_pause_cb,
         on_tray_reload: on_tray_reload_cb,

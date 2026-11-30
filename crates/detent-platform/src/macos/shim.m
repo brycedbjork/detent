@@ -42,6 +42,7 @@ typedef struct {
                             const char *bundle_id, const char *proc_name,
                             double cx, double cy, uint64_t ts_ms, bool *needs_tick_out);
     bool (*on_tick)(void *ctx, double dt_ms, uint64_t ts_ms);
+    void (*on_tap_ready)(void *ctx);
     void (*on_wake)(void *ctx);
     bool (*on_tray_toggle_pause)(void *ctx);
     void (*on_tray_reload)(void *ctx);
@@ -522,6 +523,58 @@ static uint32_t mods_from_flags(CGEventFlags flags) {
     return m;
 }
 
+void detent_macos_current_cursor_and_app(double *cx_out, double *cy_out, int32_t *pid_out,
+                                         char *bundle_buf, size_t bundle_cap,
+                                         char *name_buf, size_t name_cap) {
+    CGPoint loc = CGPointZero;
+    CGEventRef probe = CGEventCreate(NULL);
+    if (probe) {
+        loc = CGEventGetLocation(probe);
+        CFRelease(probe);
+    }
+    if (cx_out) *cx_out = loc.x;
+    if (cy_out) *cy_out = loc.y;
+
+    bundle_buf[0] = '\0';
+    name_buf[0] = '\0';
+    pid_t pid = 0;
+
+    // Resolve top-most visible window under cursor so scroll-under-cursor works even on background windows
+    CFArrayRef wins = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (wins) {
+        CFIndex count = CFArrayGetCount(wins);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(wins, i);
+            NSNumber *layer = info[(id)kCGWindowLayer];
+            if (layer && layer.intValue != 0) continue;
+            CGRect bounds = CGRectZero;
+            if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)info[(id)kCGWindowBounds], &bounds)) {
+                if (CGRectContainsPoint(bounds, loc)) {
+                    NSNumber *ownerPid = info[(id)kCGWindowOwnerPID];
+                    if (ownerPid && ownerPid.intValue > 0) {
+                        pid = (pid_t)ownerPid.intValue;
+                        break;
+                    }
+                }
+            }
+        }
+        CFRelease(wins);
+    }
+
+    NSRunningApplication *app = (pid > 0)
+        ? [NSRunningApplication runningApplicationWithProcessIdentifier:pid]
+        : [[NSWorkspace sharedWorkspace] frontmostApplication];
+    if (app) {
+        pid = app.processIdentifier;
+        if (app.bundleIdentifier) strlcpy(bundle_buf, app.bundleIdentifier.UTF8String, bundle_cap);
+        if (app.localizedName)    strlcpy(name_buf, app.localizedName.UTF8String, name_cap);
+    }
+    if (pid_out) *pid_out = (int32_t)pid;
+}
+
 static void resolve_app_for_event(CGEventRef event, int32_t *pid_out,
                                   char *bundle_buf, size_t bundle_cap,
                                   char *name_buf, size_t name_cap) {
@@ -779,6 +832,12 @@ static NSImage *make_tray_icon(BOOL paused) {
     _tapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
     CFRunLoopAddSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
     CGEventTapEnable(tap, true);
+
+    if (_cbs.on_tap_ready) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            self->_cbs.on_tap_ready(self->_ctx);
+        });
+    }
 }
 
 - (void)setupDisplayLink {
