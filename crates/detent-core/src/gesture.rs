@@ -101,18 +101,11 @@ impl PinchZoomFsm {
 
         if !self.active {
             self.active = true;
-            vec![
-                OutputAction::PinchZoom {
-                    magnification: 0.0,
-                    phase: GesturePhase::MayBegin,
-                    cursor,
-                },
-                OutputAction::PinchZoom {
-                    magnification,
-                    phase: GesturePhase::Began,
-                    cursor,
-                },
-            ]
+            vec![OutputAction::PinchZoom {
+                magnification,
+                phase: GesturePhase::Began,
+                cursor,
+            }]
         } else {
             vec![OutputAction::PinchZoom {
                 magnification,

@@ -10,13 +10,14 @@ smartshift_threshold = 4
 torque = 50
 hi_res_wheel = true        # HID++ 0x2121 (8x wheel density)
 divert_thumb = true        # HID++ 0x2150 (raw optical thumb counts handled in Rust)
+divert_gesture_button = true # HID++ 0x1B04 CID 0x00C3 (flat thumb gesture button)
 rearm_on_wake = true       # Re-apply volatile HID++ settings after sleep/reconnect
 
 [vertical]
 enabled = true
-base_speed = 2.0           # Calibrated for 8x hi-res density
-acceleration = 26.0        # Fine control on gentle rolls, brisk travel on flicks
-glide_ms = 190             # Smooth ~190ms decay with crisp stop
+base_speed = 0.35          # Calibrated for macOS FixedPtDelta + 8x hi-res density
+acceleration = 2.0         # Gentle boost on top of OS ramp
+glide_ms = 140             # Smooth trackpad-like stop without overshoot
 brake = 1.0                # Immediate deceleration when wheel stops
 invert = false
 shift_boost = 3.16         # Holding Shift multiplies scroll delta by 3.16x
@@ -29,11 +30,12 @@ invert = true              # Natural horizontal direction on MX Master 3S
 swipe_idle_ms = 140        # Idle timeout for trackpad_swipe phase ending
 
 [zoom]
-# Completely decoupled from [vertical] — tune pinch speed independently.
+# Completely decoupled from [vertical] — tune zoom speed independently.
 enabled = true
 modifier = "primary"       # Cmd on macOS, Ctrl on Linux & Windows
-gain = 1.45
-acceleration = 1.35
+method = "auto"            # auto | ctrl_wheel | pinch (ctrl_wheel in Electron/web, pinch in Apple apps)
+gain = 0.55
+acceleration = 1.0
 invert = false
 end_delay_ms = 110
 shift_boost = 3.16         # Holding Cmd+Shift+Scroll zooms 3.16x faster
@@ -46,6 +48,18 @@ gain = 1.0
 invert = false
 decay_ms = 220
 
+[gesture_button]
+# Flat thumb gesture button on MX Master 3S (CID 0x00C3):
+# - Click: Mission Control
+# - Hold + drag up/down: live 3-finger Mission Control / App Exposé
+# - Hold + drag left/right: live 3-finger switch Spaces
+enabled = true
+click_action = "mission_control"
+drag_threshold_px = 16.0
+sensitivity = 1.0
+natural = true
+freeze_cursor = true
+
 [pointer]
 # Optional cross-OS pointer acceleration curve (off by default to keep OS native feel).
 enabled = false
@@ -57,14 +71,16 @@ name = "Ponzu"
 match = ["design.ponzu.app", "com.ponzu.Ponzu", "ponzu", "Ponzu.exe"]
 thumb_mode = "smooth_pan"
 thumb_speed = 1.15
-zoom_gain = 1.55
+zoom_method = "ctrl_wheel"
+zoom_gain = 0.60
 
 [[apps]]
 name = "Figma"
 match = ["com.figma.Desktop", "figma-linux", "Figma.exe"]
 thumb_mode = "smooth_pan"
 thumb_speed = 1.15
-zoom_gain = 1.50
+zoom_method = "ctrl_wheel"
+zoom_gain = 0.60
 
 [[apps]]
 name = "Apple Messages"

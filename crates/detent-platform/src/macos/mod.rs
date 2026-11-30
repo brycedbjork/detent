@@ -3,13 +3,18 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use detent_core::config::Config;
+use detent_core::config::{Config, GestureAction};
 use detent_core::engine::DetentEngine;
-use detent_core::events::{AppContext, InputEvent, Modifiers, OutputAction, WheelSource};
-use detent_core::hidpp::{HidError, HidTransport, HidppClient, HidppEvent, ProbedDevice};
+use detent_core::events::{
+    AppContext, DockSwipeAxis, InputEvent, Modifiers, OutputAction, WheelSource,
+};
+use detent_core::hidpp::{
+    CID_GESTURE_BUTTON, HidError, HidTransport, HidppClient, HidppEvent, ProbedDevice,
+};
 use tracing::{info, warn};
 
 use crate::{
@@ -101,8 +106,17 @@ unsafe extern "C" {
         timeout_ms: u32,
     ) -> i32;
     fn detent_macos_emit_scroll(dx: f64, dy: f64, cx: f64, cy: f64, natural: bool);
+    fn detent_macos_emit_ctrl_wheel_zoom(dy: f64, cx: f64, cy: f64);
     fn detent_macos_emit_swipe(dx: f64, phase: i64, cx: f64, cy: f64);
     fn detent_macos_emit_pinch(magnification: f64, phase: i64, cx: f64, cy: f64);
+    fn detent_macos_emit_dock_swipe(
+        axis: i32,
+        delta: f64,
+        origin_offset: f64,
+        phase: i64,
+        natural: bool,
+    );
+    fn detent_macos_trigger_system_gesture(action: i32);
     fn detent_macos_current_cursor_and_app(
         cx_out: *mut f64,
         cy_out: *mut f64,
@@ -113,6 +127,7 @@ unsafe extern "C" {
         name_cap: usize,
     );
     fn detent_macos_set_pointer_enabled(enabled: bool);
+    fn detent_macos_set_gesture_held(held: bool);
     fn detent_macos_request_tick_start();
     fn detent_macos_tray_update(device_line: *const c_char, app_line: *const c_char, paused: bool);
     fn detent_macos_stop_loop();
@@ -403,6 +418,9 @@ fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
             } => unsafe {
                 detent_macos_emit_scroll(dx, dy, cursor.0, cursor.1, natural);
             },
+            OutputAction::CtrlWheelZoom { dy, cursor } => unsafe {
+                detent_macos_emit_ctrl_wheel_zoom(dy, cursor.0, cursor.1);
+            },
             OutputAction::TrackpadSwipe { dx, phase, cursor } => unsafe {
                 detent_macos_emit_swipe(dx, phase.as_macos_raw(), cursor.0, cursor.1);
             },
@@ -412,6 +430,36 @@ fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
                 cursor,
             } => unsafe {
                 detent_macos_emit_pinch(magnification, phase.as_macos_raw(), cursor.0, cursor.1);
+            },
+            OutputAction::DockSwipe {
+                axis,
+                delta,
+                origin_offset,
+                phase,
+                natural,
+            } => unsafe {
+                let axis_code = match axis {
+                    DockSwipeAxis::Horizontal => 1,
+                    DockSwipeAxis::Vertical => 2,
+                };
+                detent_macos_emit_dock_swipe(
+                    axis_code,
+                    delta,
+                    origin_offset,
+                    phase.as_macos_raw(),
+                    natural,
+                );
+            },
+            OutputAction::SystemGesture { action } => unsafe {
+                let code = match action {
+                    GestureAction::MissionControl => 1,
+                    GestureAction::AppExpose => 2,
+                    GestureAction::ShowDesktop => 3,
+                    GestureAction::None => 0,
+                };
+                if code != 0 {
+                    detent_macos_trigger_system_gesture(code);
+                }
             },
             OutputAction::PointerDelta { .. } => {
                 // Pointer delta shaping hooks into CGEventSetIntegerValueField in a future low-level pass
@@ -425,6 +473,7 @@ struct MacDaemonContext {
     control: Arc<dyn DaemonControl>,
     hid: Option<Arc<MacHidTransport>>,
     active_device: Arc<Mutex<Option<ProbedDevice>>>,
+    gesture_held: AtomicBool,
     dry_run: bool,
 }
 
@@ -470,14 +519,15 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
     let dctx = unsafe { &*(ctx as *const MacDaemonContext) };
     let slice = unsafe { std::slice::from_raw_parts(report, len) };
 
-    let thumb_idx = dctx
-        .active_device
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|d| d.features.thumb_wheel);
+    let (thumb_idx, reprog_idx) = {
+        let guard = dctx.active_device.lock().unwrap();
+        (
+            guard.as_ref().and_then(|d| d.features.thumb_wheel),
+            guard.as_ref().and_then(|d| d.features.reprog_controls),
+        )
+    };
 
-    let Some(ev) = HidppClient::parse_notification(slice, thumb_idx) else {
+    let Some(ev) = HidppClient::parse_notification(slice, thumb_idx, reprog_idx) else {
         return;
     };
 
@@ -488,6 +538,52 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
         }
         HidppEvent::DeviceDisconnected { device_index } => {
             info!("HID++ device slot {device_index} went to sleep");
+            if dctx.gesture_held.swap(false, Ordering::SeqCst) {
+                unsafe { detent_macos_set_gesture_held(false) };
+            }
+        }
+        HidppEvent::DivertedButtons { cids, .. } => {
+            let now_held = cids.contains(&CID_GESTURE_BUTTON);
+            let prev_held = dctx.gesture_held.swap(now_held, Ordering::SeqCst);
+            if now_held != prev_held {
+                unsafe { detent_macos_set_gesture_held(now_held) };
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut cx = 0.0f64;
+                let mut cy = 0.0f64;
+                let mut pid = 0i32;
+                let mut bundle_buf = [0 as c_char; 160];
+                let mut name_buf = [0 as c_char; 128];
+                unsafe {
+                    detent_macos_current_cursor_and_app(
+                        &mut cx,
+                        &mut cy,
+                        &mut pid,
+                        bundle_buf.as_mut_ptr(),
+                        bundle_buf.len(),
+                        name_buf.as_mut_ptr(),
+                        name_buf.len(),
+                    );
+                }
+                let app = AppContext {
+                    bundle_id: cstr_to_opt(bundle_buf.as_ptr()),
+                    process_name: cstr_to_opt(name_buf.as_ptr()),
+                    window_class: None,
+                    pid: pid.max(0) as u32,
+                };
+                let actions = {
+                    let mut eng = dctx.engine.lock().unwrap();
+                    eng.handle_input(InputEvent::GestureButton {
+                        pressed: now_held,
+                        app,
+                        cursor: (cx, cy),
+                        timestamp_ms: now_ms,
+                    })
+                };
+                dispatch_actions(actions, dctx.dry_run);
+            }
         }
         HidppEvent::ThumbWheel { delta, .. } if delta != 0 => {
             let now_ms = SystemTime::now()
@@ -664,11 +760,13 @@ extern "C" fn on_pointer_move_cb(
         window_class: None,
         pid: pid.max(0) as u32,
     };
-    let (actions, needs_tick) = {
+    let (actions, needs_tick, freeze_gesture) = {
         let mut eng = dctx.engine.lock().unwrap();
         if eng.is_paused() {
             return false;
         }
+        let freeze =
+            eng.is_gesture_button_held() && eng.config_snapshot().gesture_button.freeze_cursor;
         let acts = eng.handle_input(InputEvent::PointerMove {
             dx,
             dy,
@@ -676,14 +774,18 @@ extern "C" fn on_pointer_move_cb(
             cursor: (cx, cy),
             timestamp_ms: ts_ms,
         });
-        (acts, eng.needs_tick())
+        (acts, eng.needs_tick(), freeze)
     };
     if !needs_tick_out.is_null() {
         unsafe { *needs_tick_out = needs_tick };
     }
-    let consumed = actions
-        .iter()
-        .any(|a| matches!(a, OutputAction::SmoothScroll { .. }));
+    let consumed = freeze_gesture
+        || actions.iter().any(|a| {
+            matches!(
+                a,
+                OutputAction::SmoothScroll { .. } | OutputAction::DockSwipe { .. }
+            )
+        });
     dispatch_actions(actions, dctx.dry_run);
     consumed && !dctx.dry_run
 }
@@ -757,6 +859,7 @@ pub fn run_daemon(
         control,
         hid: hid.clone(),
         active_device: Arc::clone(&active_device_out),
+        gesture_held: AtomicBool::new(false),
         dry_run: opts.dry_run,
     });
     let ctx_ptr = Box::into_raw(ctx);

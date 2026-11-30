@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::GestureAction;
+
 /// Magic `CGEventSourceUserData` / synthetic marker (`"DTNT"`) stamped on events
 /// emitted by `detent` so our own OS event tap passes them straight through without echoing.
 pub const SYNTHETIC_EVENT_TAG: i64 = 0x4454_4E54;
@@ -83,6 +85,13 @@ pub enum InputEvent {
         cursor: (f64, f64),
         timestamp_ms: u64,
     },
+    /// Hardware thumb gesture button press/release (e.g. MX Master 3S CID `0x00C3`).
+    GestureButton {
+        pressed: bool,
+        app: AppContext,
+        cursor: (f64, f64),
+        timestamp_ms: u64,
+    },
     PointerMove {
         dx: f64,
         dy: f64,
@@ -113,6 +122,16 @@ impl GesturePhase {
     }
 }
 
+/// Axis locked for a live macOS 3-finger DockSwipe gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockSwipeAxis {
+    /// Horizontal Space / Desktop switching (3-finger swipe left/right).
+    Horizontal = 1,
+    /// Vertical Mission Control / App Exposé (3-finger swipe up/down).
+    Vertical = 2,
+}
+
 /// OS-agnostic output actions emitted by [`crate::DetentEngine`] for `detent-platform` to inject.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -124,6 +143,8 @@ pub enum OutputAction {
         cursor: (f64, f64),
         natural: bool,
     },
+    /// Continuous `Ctrl + ScrollWheel` zoom step (used by Electron/Chromium/web canvas apps).
+    CtrlWheelZoom { dy: f64, cursor: (f64, f64) },
     /// Native trackpad-style pinch-to-zoom magnification step.
     PinchZoom {
         magnification: f64,
@@ -136,6 +157,16 @@ pub enum OutputAction {
         phase: GesturePhase,
         cursor: (f64, f64),
     },
+    /// Live continuous 3-finger macOS DockSwipe (Mission Control / App Exposé / Switch Spaces).
+    DockSwipe {
+        axis: DockSwipeAxis,
+        delta: f64,
+        origin_offset: f64,
+        phase: GesturePhase,
+        natural: bool,
+    },
+    /// Discrete system gesture triggered on click (Mission Control, App Exposé, Show Desktop).
+    SystemGesture { action: GestureAction },
     /// Shaped pointer movement delta when `[pointer].enabled = true`.
     PointerDelta { dx: f64, dy: f64 },
 }

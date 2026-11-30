@@ -5,6 +5,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <pthread.h>
 #import <signal.h>
+#import <dlfcn.h>
 #import <mach/mach_time.h>
 #import <math.h>
 #import <stdint.h>
@@ -418,6 +419,7 @@ void detent_macos_emit_scroll(double dx, double dy, double cx, double cy, bool n
     if (!ev) return;
     CGEventSetType(ev, kCGEventScrollWheel);
     CGEventSetLocation(ev, CGPointMake(cx, cy));
+    CGEventSetFlags(ev, 0); // Prevent held Shift (speed boost) from turning vertical scroll horizontal
     CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DETENT_MAGIC_TAG);
     CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
     CGEventSetIntegerValueField(ev, (CGEventField)137, natural ? 1 : 0);
@@ -433,6 +435,43 @@ void detent_macos_emit_scroll(double dx, double dy, double cx, double cy, bool n
     CFRelease(ev);
 }
 
+void detent_macos_emit_ctrl_wheel_zoom(double dy, double cx, double cy) {
+    static double s_zoom_carry = 0.0;
+    if (dy == 0.0) {
+        s_zoom_carry = 0.0;
+        return;
+    }
+    if (s_zoom_carry != 0.0 && ((s_zoom_carry > 0.0) != (dy > 0.0))) {
+        s_zoom_carry = 0.0;
+    }
+    double total = s_zoom_carry + dy;
+    int64_t px_y = (int64_t)llround(total);
+    if (px_y == 0) {
+        s_zoom_carry = total;
+        return;
+    }
+    s_zoom_carry = total - (double)px_y;
+
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGEventSetType(ev, kCGEventScrollWheel);
+    CGEventSetLocation(ev, CGPointMake(cx, cy));
+    CGEventSetFlags(ev, kCGEventFlagMaskControl); // ctrlKey=true, Cmd/Shift/Alt stripped
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventIsContinuous, 1);
+    CGEventSetIntegerValueField(ev, (CGEventField)137, 1);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis1, line_delta_from_px((double)px_y));
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis1, px_y);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis1, (double)px_y / 10.0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventDeltaAxis2, 0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventPointDeltaAxis2, 0);
+    CGEventSetDoubleValueField(ev, kCGScrollWheelEventFixedPtDeltaAxis2, 0.0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventScrollPhase, 0);
+    CGEventSetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase, 0);
+    CGEventPost(kCGSessionEventTap, ev);
+    CFRelease(ev);
+}
+
 void detent_macos_emit_swipe(double dx, int64_t phase, double cx, double cy) {
     int64_t px_x = (int64_t)llround(dx);
     CGPoint loc = CGPointMake(cx, cy);
@@ -442,6 +481,7 @@ void detent_macos_emit_swipe(double dx, int64_t phase, double cx, double cy) {
     if (scroll) {
         CGEventSetType(scroll, kCGEventScrollWheel);
         CGEventSetLocation(scroll, loc);
+        CGEventSetFlags(scroll, 0);
         CGEventSetIntegerValueField(scroll, kCGEventSourceUserData, DETENT_MAGIC_TAG);
         CGEventSetIntegerValueField(scroll, kCGScrollWheelEventIsContinuous, 1);
         CGEventSetIntegerValueField(scroll, (CGEventField)137, 1);
@@ -461,6 +501,7 @@ void detent_macos_emit_swipe(double dx, int64_t phase, double cx, double cy) {
     if (gesture) {
         CGEventSetType(gesture, (CGEventType)29);
         CGEventSetLocation(gesture, loc);
+        CGEventSetFlags(gesture, 0);
         CGEventSetIntegerValueField(gesture, kCGEventSourceUserData, DETENT_MAGIC_TAG);
         CGEventSetIntegerValueField(gesture, (CGEventField)110, 6);
         CGEventSetDoubleValueField(gesture, (CGEventField)118, dx);
@@ -474,14 +515,106 @@ void detent_macos_emit_swipe(double dx, int64_t phase, double cx, double cy) {
 void detent_macos_emit_pinch(double magnification, int64_t phase, double cx, double cy) {
     CGEventRef ev = CGEventCreate(NULL);
     if (!ev) return;
-    CGEventSetType(ev, (CGEventType)29); // NSEventTypeGesture
+    CGEventSetType(ev, (CGEventType)29); // NSEventTypeGesture -> NSEventTypeMagnify (30)
     CGEventSetLocation(ev, CGPointMake(cx, cy));
+    CGEventSetFlags(ev, 0);
     CGEventSetIntegerValueField(ev, kCGEventSourceUserData, DETENT_MAGIC_TAG);
     CGEventSetIntegerValueField(ev, (CGEventField)110, 8); // kIOHIDEventTypeZoom / Magnify
     CGEventSetDoubleValueField(ev, (CGEventField)113, magnification);
     CGEventSetIntegerValueField(ev, (CGEventField)132, phase);
     CGEventPost(kCGSessionEventTap, ev);
     CFRelease(ev);
+}
+
+static uint64_t g_dock_swipe_seq = 0;
+
+static void post_dock_swipe_pair(int32_t axis, double delta, double origin_offset,
+                                 int64_t phase, bool natural) {
+    CGEventRef e30 = CGEventCreate(NULL);
+    CGEventRef e29 = CGEventCreate(NULL);
+    if (!e30 || !e29) {
+        if (e30) CFRelease(e30);
+        if (e29) CFRelease(e29);
+        return;
+    }
+
+    const double kDockSwipeMagic = 33231.0;
+    const double weird_axis = (axis == 1) ? 1.401298464324817e-45 : 2.802596928649634e-45;
+
+    CGEventSetFlags(e30, 0);
+    CGEventSetIntegerValueField(e30, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+    CGEventSetDoubleValueField(e30, (CGEventField)55, 30.0);
+    CGEventSetDoubleValueField(e30, (CGEventField)110, 23.0); // kIOHIDEventTypeDockSwipe
+    CGEventSetDoubleValueField(e30, (CGEventField)132, (double)phase);
+    CGEventSetDoubleValueField(e30, (CGEventField)134, (double)phase);
+    CGEventSetDoubleValueField(e30, (CGEventField)124, origin_offset);
+    Float32 ofs32 = (Float32)origin_offset;
+    uint32_t ofs_bits = 0;
+    memcpy(&ofs_bits, &ofs32, sizeof(ofs32));
+    CGEventSetIntegerValueField(e30, (CGEventField)135, (int64_t)ofs_bits);
+    CGEventSetDoubleValueField(e30, (CGEventField)41, kDockSwipeMagic);
+    CGEventSetDoubleValueField(e30, (CGEventField)119, weird_axis);
+    CGEventSetDoubleValueField(e30, (CGEventField)139, weird_axis);
+    CGEventSetDoubleValueField(e30, (CGEventField)123, (double)axis);
+    CGEventSetDoubleValueField(e30, (CGEventField)165, (double)axis);
+    CGEventSetIntegerValueField(e30, (CGEventField)136, natural ? 1 : 0);
+
+    if (phase == 4 || phase == 8) {
+        double exit_speed = delta * 100.0;
+        CGEventSetDoubleValueField(e30, (CGEventField)129, exit_speed);
+        CGEventSetDoubleValueField(e30, (CGEventField)130, exit_speed);
+    }
+
+    CGEventSetFlags(e29, 0);
+    CGEventSetIntegerValueField(e29, kCGEventSourceUserData, DETENT_MAGIC_TAG);
+    CGEventSetDoubleValueField(e29, (CGEventField)55, 29.0);
+    CGEventSetDoubleValueField(e29, (CGEventField)41, kDockSwipeMagic);
+
+    CGEventPost(kCGSessionEventTap, e30);
+    CGEventPost(kCGSessionEventTap, e29);
+    CFRelease(e30);
+    CFRelease(e29);
+}
+
+void detent_macos_emit_dock_swipe(int32_t axis, double delta, double origin_offset,
+                                  int64_t phase, bool natural) {
+    if (phase == 1) {
+        g_dock_swipe_seq += 1;
+    }
+    post_dock_swipe_pair(axis, delta, origin_offset, phase, natural);
+
+    // Safety resend of Ended/Cancelled after 180ms if Dock missed the end frame under load
+    if (phase == 4 || phase == 8) {
+        uint64_t seq = g_dock_swipe_seq;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_MSEC)),
+                       dispatch_get_main_queue(), ^{
+            if (g_dock_swipe_seq == seq) {
+                post_dock_swipe_pair(axis, delta, origin_offset, phase, natural);
+            }
+        });
+    }
+}
+
+typedef void (*CoreDockSendNotificationFn)(CFStringRef notification, void *unknown);
+
+void detent_macos_trigger_system_gesture(int32_t action) {
+    static CoreDockSendNotificationFn s_fn = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_fn = (CoreDockSendNotificationFn)dlsym(RTLD_DEFAULT, "CoreDockSendNotification");
+    });
+    if (!s_fn) return;
+    CFStringRef notif = NULL;
+    if (action == 1) {
+        notif = CFSTR("com.apple.expose.awake");       // Mission Control
+    } else if (action == 2) {
+        notif = CFSTR("com.apple.expose.front.awake"); // App Expose
+    } else if (action == 3) {
+        notif = CFSTR("com.apple.showdesktop.awake");  // Show Desktop
+    }
+    if (notif) {
+        s_fn(notif, NULL);
+    }
 }
 
 // ============================================================================
@@ -498,6 +631,7 @@ void detent_macos_emit_pinch(double magnification, int64_t phase, double cx, dou
     uint64_t _lastTickMs;
     BOOL _pointerEnabled;
     BOOL _middleDragging;
+    BOOL _gestureHeld;
     BOOL _showTray;
     BOOL _paused;
     NSStatusItem *_statusItem;
@@ -701,13 +835,15 @@ static CGEventRef detent_tap_cb(CGEventTapProxy proxy, CGEventType type,
         return event;
     }
 
-    if (type == kCGEventMouseMoved && ctrl->_pointerEnabled && ctrl->_cbs.on_pointer_move) {
+    if (type == kCGEventMouseMoved && (ctrl->_gestureHeld || ctrl->_pointerEnabled) && ctrl->_cbs.on_pointer_move) {
         double dx = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
         double dy = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
         if (dx != 0.0 || dy != 0.0) {
             resolve_app_for_event(event, &pid, bundle, sizeof(bundle), name, sizeof(name));
-            ctrl->_cbs.on_pointer_move(ctrl->_ctx, dx, dy, pid, bundle, name,
-                                       loc.x, loc.y, now, &needs_tick);
+            bool consume = ctrl->_cbs.on_pointer_move(ctrl->_ctx, dx, dy, pid, bundle, name,
+                                                      loc.x, loc.y, now, &needs_tick);
+            if (needs_tick) [ctrl ensureDisplayLinkRunning];
+            if (consume) return NULL;
         }
     }
 
@@ -944,6 +1080,12 @@ static NSImage *make_tray_icon(BOOL paused) {
 void detent_macos_set_pointer_enabled(bool enabled) {
     if (g_controller) {
         g_controller->_pointerEnabled = enabled ? YES : NO;
+    }
+}
+
+void detent_macos_set_gesture_held(bool held) {
+    if (g_controller) {
+        g_controller->_gestureHeld = held ? YES : NO;
     }
 }
 

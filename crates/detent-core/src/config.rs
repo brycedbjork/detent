@@ -64,7 +64,7 @@ pub enum ThumbMode {
     Disabled,
 }
 
-/// Modifier key that converts main scroll wheel motion into native pinch-to-zoom.
+/// Modifier key that converts main scroll wheel motion into zoom.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ZoomModifier {
@@ -75,6 +75,37 @@ pub enum ZoomModifier {
     Ctrl,
     Alt,
     Disabled,
+}
+
+/// Output mechanism used to deliver zoom gestures to applications.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoomMethod {
+    /// Automatic per-app selection: native `Magnify` pinch for Apple/AppKit apps
+    /// (Preview, Photos, Maps, Safari, Freeform, iWork, Adobe, Sketch) and smooth
+    /// continuous `Ctrl + ScrollWheel` for Electron, Chromium, and web canvas apps
+    /// (Ponzu, Figma, Chrome, VS Code, Miro, etc.) with zero pinch deadzone.
+    #[default]
+    Auto,
+    /// Emit continuous `Ctrl + ScrollWheel` everywhere.
+    CtrlWheel,
+    /// Emit native OS pinch magnification gestures (`NSEventTypeMagnify` on macOS).
+    Pinch,
+}
+
+/// Action triggered by clicking the hardware gesture button (e.g. MX Master 3S thumb button).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureAction {
+    /// Open/toggle Mission Control (same as 3-finger swipe up).
+    #[default]
+    MissionControl,
+    /// Open/toggle App Exposé (same as 3-finger swipe down).
+    AppExpose,
+    /// Reveal the desktop.
+    ShowDesktop,
+    /// Do nothing on click (drag-only).
+    None,
 }
 
 /// Top-level `detent` configuration stored in `~/.config/detent/config.toml`.
@@ -89,10 +120,13 @@ pub struct Config {
     pub vertical: VerticalConfig,
     /// Horizontal thumb wheel defaults (overrideable per app).
     pub thumb: ThumbConfig,
-    /// Independent `Cmd/Ctrl + Scroll` pinch-to-zoom settings (decoupled from `[vertical]`).
+    /// Independent `Cmd/Ctrl + Scroll` zoom settings (decoupled from `[vertical]`).
     pub zoom: ZoomConfig,
     /// Middle-button (wheel-click) drag panning with optional inertia.
     pub middle_pan: MiddlePanConfig,
+    /// Hardware thumb gesture button (MX Master 3S flat thumb button): click for Mission Control,
+    /// hold + drag for live 3-finger Mission Control / App Exposé / Space switching.
+    pub gesture_button: GestureButtonConfig,
     /// Optional cross-OS pointer acceleration curve.
     pub pointer: PointerConfig,
     /// Per-application rule overrides matched across macOS bundle IDs, Linux WM_CLASS, and Windows exe names.
@@ -108,6 +142,7 @@ impl Default for Config {
             thumb: ThumbConfig::default(),
             zoom: ZoomConfig::default(),
             middle_pan: MiddlePanConfig::default(),
+            gesture_button: GestureButtonConfig::default(),
             pointer: PointerConfig::default(),
             apps: Vec::new(),
         }
@@ -130,6 +165,8 @@ pub struct DeviceConfig {
     pub hi_res_wheel: bool,
     /// Divert raw optical thumb wheel reports to `detent` via HID++ `0x2150`.
     pub divert_thumb: bool,
+    /// Divert the flat thumb gesture button (HID++ `0x1B04` CID `0x00C3`) for Mission Control & drag gestures.
+    pub divert_gesture_button: bool,
     /// Automatically re-apply volatile HID++ settings after OS sleep or wireless reconnect.
     pub rearm_on_wake: bool,
 }
@@ -143,6 +180,7 @@ impl Default for DeviceConfig {
             torque: 50,
             hi_res_wheel: true,
             divert_thumb: true,
+            divert_gesture_button: true,
             rearm_on_wake: true,
         }
     }
@@ -211,11 +249,13 @@ impl Default for ThumbConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ZoomConfig {
-    /// Enable modifier + scroll wheel native pinch-to-zoom.
+    /// Enable modifier + scroll wheel zoom.
     pub enabled: bool,
-    /// Modifier key that engages pinch-to-zoom (`primary` = Cmd on macOS, Ctrl on Linux/Windows).
+    /// Modifier key that engages zoom (`primary` = Cmd on macOS, Ctrl on Linux/Windows).
     pub modifier: ZoomModifier,
-    /// Independent pinch zoom gain, completely decoupled from `[vertical]`.
+    /// Delivery mechanism (`auto`, `ctrl_wheel`, or `pinch`).
+    pub method: ZoomMethod,
+    /// Independent zoom gain, completely decoupled from `[vertical]`.
     pub gain: f64,
     /// Zoom acceleration curve factor (`1.0` = linear).
     pub acceleration: f64,
@@ -232,11 +272,75 @@ impl Default for ZoomConfig {
         Self {
             enabled: true,
             modifier: ZoomModifier::Primary,
+            method: ZoomMethod::Auto,
             gain: 1.45,
             acceleration: 1.35,
             invert: false,
             end_delay_ms: 110,
             shift_boost: 3.16,
+        }
+    }
+}
+
+impl ZoomConfig {
+    /// Returns true if zoom should be delivered as continuous `Ctrl + ScrollWheel` rather than
+    /// native `NSEventTypeMagnify` pinch for the target application.
+    pub fn should_use_ctrl_wheel(&self, app: &AppContext, is_macos: bool) -> bool {
+        match self.method {
+            ZoomMethod::CtrlWheel => true,
+            ZoomMethod::Pinch => false,
+            ZoomMethod::Auto => {
+                if !is_macos {
+                    return true;
+                }
+                let Some(bid) = app.bundle_id.as_deref() else {
+                    return true;
+                };
+                let b = bid.to_ascii_lowercase();
+                let is_native_pinch_app = matches!(
+                    b.as_str(),
+                    "com.apple.preview"
+                        | "com.apple.photos"
+                        | "com.apple.maps"
+                        | "com.apple.freeform"
+                        | "com.apple.safari"
+                        | "com.apple.finder"
+                        | "com.bohemiancoding.sketch3"
+                ) || b.starts_with("com.apple.iwork.")
+                    || b.starts_with("com.adobe.")
+                    || b.starts_with("com.seriflabs.");
+                !is_native_pinch_app
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct GestureButtonConfig {
+    /// Enable click and hold+drag gestures on the MX Master 3S thumb gesture button (CID `0x00C3`).
+    pub enabled: bool,
+    /// Action performed on a quick click (release before dragging past `drag_threshold_px`).
+    pub click_action: GestureAction,
+    /// Drag travel in pixels required before switching from click to live 3-finger drag.
+    pub drag_threshold_px: f64,
+    /// Live 3-finger DockSwipe sensitivity multiplier (`1.0` = ~1:1 trackpad feel).
+    pub sensitivity: f64,
+    /// Natural direction matching macOS 3-finger swipe (drag up = Mission Control, drag down = App Exposé).
+    pub natural: bool,
+    /// Hold cursor steady while dragging a gesture so pointer does not wander.
+    pub freeze_cursor: bool,
+}
+
+impl Default for GestureButtonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            click_action: GestureAction::MissionControl,
+            drag_threshold_px: 16.0,
+            sensitivity: 1.0,
+            natural: true,
+            freeze_cursor: true,
         }
     }
 }
@@ -303,6 +407,7 @@ pub struct AppRule {
     pub thumb_speed: Option<f64>,
     pub thumb_invert: Option<bool>,
     pub swipe_idle_ms: Option<u32>,
+    pub zoom_method: Option<ZoomMethod>,
     pub zoom_gain: Option<f64>,
     pub zoom_invert: Option<bool>,
     pub middle_pan_enabled: Option<bool>,
@@ -316,6 +421,7 @@ pub struct EffectiveProfile {
     pub thumb: ThumbConfig,
     pub zoom: ZoomConfig,
     pub middle_pan: MiddlePanConfig,
+    pub gesture_button: GestureButtonConfig,
     pub pointer: PointerConfig,
 }
 
@@ -360,6 +466,18 @@ impl Config {
         }
 
         check_finite_range("middle_pan.gain", self.middle_pan.gain, 0.05, 20.0)?;
+        check_finite_range(
+            "gesture_button.drag_threshold_px",
+            self.gesture_button.drag_threshold_px,
+            2.0,
+            200.0,
+        )?;
+        check_finite_range(
+            "gesture_button.sensitivity",
+            self.gesture_button.sensitivity,
+            0.1,
+            10.0,
+        )?;
         check_finite_range("pointer.speed", self.pointer.speed, 0.05, 20.0)?;
         check_finite_range("pointer.acceleration", self.pointer.acceleration, 0.0, 10.0)?;
 
@@ -397,6 +515,7 @@ impl Config {
             thumb: self.thumb.clone(),
             zoom: self.zoom.clone(),
             middle_pan: self.middle_pan.clone(),
+            gesture_button: self.gesture_button.clone(),
             pointer: self.pointer.clone(),
         };
 
@@ -443,6 +562,9 @@ impl Config {
                 }
                 if let Some(ms) = rule.swipe_idle_ms {
                     profile.thumb.swipe_idle_ms = ms;
+                }
+                if let Some(m) = rule.zoom_method {
+                    profile.zoom.method = m;
                 }
                 if let Some(g) = rule.zoom_gain {
                     profile.zoom.gain = g;
@@ -733,8 +855,13 @@ mod tests {
     fn embedded_presets_validate() {
         let mx: Config = toml::from_str(PRESET_MX_MASTER_3S_CANVAS).unwrap();
         mx.validate().unwrap();
-        assert_eq!(mx.vertical.base_speed, 2.0);
-        assert_eq!(mx.zoom.gain, 1.45);
+        assert!((mx.vertical.base_speed - 0.35).abs() < 1e-6);
+        assert!((mx.zoom.gain - 0.55).abs() < 1e-6);
+        assert_eq!(mx.zoom.method, ZoomMethod::Auto);
+        assert_eq!(
+            mx.gesture_button.click_action,
+            GestureAction::MissionControl
+        );
 
         let def: Config = toml::from_str(PRESET_DEFAULT).unwrap();
         def.validate().unwrap();
@@ -758,7 +885,8 @@ mod tests {
         });
         assert_eq!(ponzu_win.matched_rule.as_deref(), Some("Ponzu"));
         assert_eq!(ponzu_win.thumb.mode, ThumbMode::SmoothPan);
-        assert!((ponzu_win.zoom.gain - 1.55).abs() < 1e-6);
+        assert_eq!(ponzu_win.zoom.method, ZoomMethod::CtrlWheel);
+        assert!((ponzu_win.zoom.gain - 0.60).abs() < 1e-6);
     }
 
     #[test]

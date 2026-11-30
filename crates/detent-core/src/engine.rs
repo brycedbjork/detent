@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 
-use crate::config::{Config, EffectiveProfile, ThumbMode, ZoomModifier};
+use crate::config::{Config, EffectiveProfile, GestureAction, ThumbMode, ZoomModifier};
 use crate::events::{
-    AppContext, InputEvent, Modifiers, OutputAction, TelemetryRecord, WheelSource,
+    AppContext, DockSwipeAxis, GesturePhase, InputEvent, Modifiers, OutputAction, TelemetryRecord,
+    WheelSource,
 };
 use crate::gesture::{PinchZoomFsm, TrackpadSwipeFsm};
 use crate::physics::{
@@ -14,6 +15,30 @@ use crate::physics::{
 };
 
 const TELEMETRY_RING_CAPACITY: usize = 256;
+
+/// State machine for the MX Master 3S thumb gesture button (click = Mission Control,
+/// hold + drag = live 3-finger DockSwipe for Mission Control / App Exposé / Spaces).
+#[derive(Debug, Default)]
+struct GestureButtonState {
+    pressed: bool,
+    accum_x: f64,
+    accum_y: f64,
+    locked_axis: Option<DockSwipeAxis>,
+    origin_offset: f64,
+    last_delta: f64,
+    natural: bool,
+}
+
+impl GestureButtonState {
+    fn reset(&mut self) {
+        self.pressed = false;
+        self.accum_x = 0.0;
+        self.accum_y = 0.0;
+        self.locked_axis = None;
+        self.origin_offset = 0.0;
+        self.last_delta = 0.0;
+    }
+}
 
 /// Central portable event router combining live config, independent physics integrators,
 /// trackpad gesture state machines, and structured telemetry capture.
@@ -27,9 +52,11 @@ pub struct DetentEngine {
     middle_pan: MiddlePanIntegrator,
     swipe_fsm: TrackpadSwipeFsm,
     pinch_fsm: PinchZoomFsm,
+    gesture_btn: GestureButtonState,
     last_app: AppContext,
     last_zoom_cursor: (f64, f64),
     last_zoom_end_delay_ms: u32,
+    last_zoom_uses_ctrl_wheel: bool,
     telemetry: VecDeque<TelemetryRecord>,
 }
 
@@ -45,9 +72,11 @@ impl DetentEngine {
             middle_pan: MiddlePanIntegrator::default(),
             swipe_fsm: TrackpadSwipeFsm::default(),
             pinch_fsm: PinchZoomFsm::default(),
+            gesture_btn: GestureButtonState::default(),
             last_app: AppContext::default(),
             last_zoom_cursor: (0.0, 0.0),
             last_zoom_end_delay_ms: 110,
+            last_zoom_uses_ctrl_wheel: true,
             telemetry: VecDeque::with_capacity(TELEMETRY_RING_CAPACITY),
         }
     }
@@ -77,7 +106,12 @@ impl DetentEngine {
             self.middle_pan.reset();
             self.swipe_fsm.reset();
             self.pinch_fsm.reset();
+            self.gesture_btn.reset();
         }
+    }
+
+    pub fn is_gesture_button_held(&self) -> bool {
+        self.gesture_btn.pressed
     }
 
     pub fn last_app(&self) -> &AppContext {
@@ -158,8 +192,11 @@ impl DetentEngine {
                             && self.zoom_modifier_active(modifiers, profile.zoom.modifier)
                             && delta_y != 0.0
                         {
+                            let use_ctrl_wheel =
+                                profile.zoom.should_use_ctrl_wheel(&app, self.is_macos);
                             self.last_zoom_cursor = cursor;
                             self.last_zoom_end_delay_ms = profile.zoom.end_delay_ms;
+                            self.last_zoom_uses_ctrl_wheel = use_ctrl_wheel;
                             self.zoom.push(
                                 delta_y,
                                 hi_res,
@@ -168,20 +205,41 @@ impl DetentEngine {
                                 &profile.zoom,
                             );
                             if let Some(mag) = self.zoom.step(8.33) {
-                                let out = self.pinch_fsm.push(
-                                    mag,
-                                    cursor,
-                                    timestamp_ms,
-                                    profile.zoom.end_delay_ms,
-                                );
-                                self.record(
-                                    timestamp_ms,
-                                    "zoom",
-                                    &app,
-                                    format!("wheel dy={delta_y:.1} + mod"),
-                                    format!("pinch mag={mag:+.4} (gain {:.2}x)", profile.zoom.gain),
-                                );
-                                actions.extend(out);
+                                if use_ctrl_wheel {
+                                    let wheel_dy = 100.0 * (1.0 + mag.clamp(-0.7, 2.0)).ln();
+                                    self.record(
+                                        timestamp_ms,
+                                        "zoom",
+                                        &app,
+                                        format!("wheel dy={delta_y:.1} + mod"),
+                                        format!(
+                                            "ctrl_wheel dy={wheel_dy:+.1}px (gain {:.2}x)",
+                                            profile.zoom.gain
+                                        ),
+                                    );
+                                    actions.push(OutputAction::CtrlWheelZoom {
+                                        dy: wheel_dy,
+                                        cursor,
+                                    });
+                                } else {
+                                    let out = self.pinch_fsm.push(
+                                        mag,
+                                        cursor,
+                                        timestamp_ms,
+                                        profile.zoom.end_delay_ms,
+                                    );
+                                    self.record(
+                                        timestamp_ms,
+                                        "zoom",
+                                        &app,
+                                        format!("wheel dy={delta_y:.1} + mod"),
+                                        format!(
+                                            "pinch mag={mag:+.4} (gain {:.2}x)",
+                                            profile.zoom.gain
+                                        ),
+                                    );
+                                    actions.extend(out);
+                                }
                             }
                         } else if profile.vertical.enabled && delta_y != 0.0 {
                             self.vertical.push(
@@ -260,6 +318,69 @@ impl DetentEngine {
                 }
             }
 
+            InputEvent::GestureButton {
+                pressed,
+                app,
+                timestamp_ms,
+                ..
+            } => {
+                self.last_app = app.clone();
+                let profile = cfg.resolve_for_app(&app);
+                if !profile.gesture_button.enabled {
+                    self.gesture_btn.reset();
+                } else if pressed {
+                    self.gesture_btn.reset();
+                    self.gesture_btn.pressed = true;
+                    self.gesture_btn.natural = profile.gesture_button.natural;
+                    self.record(
+                        timestamp_ms,
+                        "gesture_button",
+                        &app,
+                        "gesture_button down".to_string(),
+                        "armed (click=Mission Control, drag=3-finger swipe)".to_string(),
+                    );
+                } else if self.gesture_btn.pressed {
+                    if let Some(axis) = self.gesture_btn.locked_axis {
+                        let same_dir = self.gesture_btn.last_delta == 0.0
+                            || self.gesture_btn.last_delta.signum()
+                                == self.gesture_btn.origin_offset.signum();
+                        let phase = if same_dir || self.gesture_btn.origin_offset.abs() > 0.25 {
+                            GesturePhase::Ended
+                        } else {
+                            GesturePhase::Cancelled
+                        };
+                        actions.push(OutputAction::DockSwipe {
+                            axis,
+                            delta: self.gesture_btn.last_delta,
+                            origin_offset: self.gesture_btn.origin_offset,
+                            phase,
+                            natural: self.gesture_btn.natural,
+                        });
+                        self.record(
+                            timestamp_ms,
+                            "gesture_button",
+                            &app,
+                            format!("gesture_button up after {axis:?} drag"),
+                            format!(
+                                "DockSwipe {phase:?} offset={:+.3}",
+                                self.gesture_btn.origin_offset
+                            ),
+                        );
+                    } else if profile.gesture_button.click_action != GestureAction::None {
+                        let action = profile.gesture_button.click_action;
+                        actions.push(OutputAction::SystemGesture { action });
+                        self.record(
+                            timestamp_ms,
+                            "gesture_button",
+                            &app,
+                            "gesture_button click".to_string(),
+                            format!("SystemGesture({action:?})"),
+                        );
+                    }
+                    self.gesture_btn.reset();
+                }
+            }
+
             InputEvent::PointerMove {
                 dx,
                 dy,
@@ -269,7 +390,65 @@ impl DetentEngine {
             } => {
                 self.last_app = app.clone();
                 let profile = cfg.resolve_for_app(&app);
-                if profile.middle_pan.enabled && self.middle_pan.is_dragging() {
+                if profile.gesture_button.enabled && self.gesture_btn.pressed {
+                    self.gesture_btn.accum_x += dx;
+                    self.gesture_btn.accum_y += dy;
+                    let sens = profile.gesture_button.sensitivity;
+                    if let Some(axis) = self.gesture_btn.locked_axis {
+                        let delta = match axis {
+                            DockSwipeAxis::Vertical => dy * (sens / 700.0),
+                            DockSwipeAxis::Horizontal => -dx * (sens / 1100.0),
+                        };
+                        if delta.abs() > 1e-6 {
+                            self.gesture_btn.origin_offset =
+                                (self.gesture_btn.origin_offset + delta).clamp(-2.0, 2.0);
+                            self.gesture_btn.last_delta = delta;
+                            actions.push(OutputAction::DockSwipe {
+                                axis,
+                                delta,
+                                origin_offset: self.gesture_btn.origin_offset,
+                                phase: GesturePhase::Changed,
+                                natural: self.gesture_btn.natural,
+                            });
+                        }
+                    } else {
+                        let dist = self.gesture_btn.accum_x.hypot(self.gesture_btn.accum_y);
+                        if dist >= profile.gesture_button.drag_threshold_px {
+                            let axis = if self.gesture_btn.accum_y.abs()
+                                >= self.gesture_btn.accum_x.abs()
+                            {
+                                DockSwipeAxis::Vertical
+                            } else {
+                                DockSwipeAxis::Horizontal
+                            };
+                            let delta = match axis {
+                                DockSwipeAxis::Vertical => {
+                                    self.gesture_btn.accum_y * (sens / 700.0)
+                                }
+                                DockSwipeAxis::Horizontal => {
+                                    -self.gesture_btn.accum_x * (sens / 1100.0)
+                                }
+                            };
+                            self.gesture_btn.locked_axis = Some(axis);
+                            self.gesture_btn.origin_offset = delta.clamp(-2.0, 2.0);
+                            self.gesture_btn.last_delta = delta;
+                            self.record(
+                                timestamp_ms,
+                                "gesture_button",
+                                &app,
+                                format!("drag locked {axis:?}"),
+                                format!("DockSwipe Began delta={delta:+.3}"),
+                            );
+                            actions.push(OutputAction::DockSwipe {
+                                axis,
+                                delta,
+                                origin_offset: self.gesture_btn.origin_offset,
+                                phase: GesturePhase::Began,
+                                natural: self.gesture_btn.natural,
+                            });
+                        }
+                    }
+                } else if profile.middle_pan.enabled && self.middle_pan.is_dragging() {
                     let (sx, sy) = self.middle_pan.on_drag_move(
                         dx,
                         dy,
@@ -316,12 +495,20 @@ impl DetentEngine {
                 }
 
                 if let Some(mag) = self.zoom.step(dt_ms) {
-                    actions.extend(self.pinch_fsm.push(
-                        mag,
-                        self.last_zoom_cursor,
-                        timestamp_ms,
-                        self.last_zoom_end_delay_ms,
-                    ));
+                    if self.last_zoom_uses_ctrl_wheel {
+                        let wheel_dy = 100.0 * (1.0 + mag.clamp(-0.7, 2.0)).ln();
+                        actions.push(OutputAction::CtrlWheelZoom {
+                            dy: wheel_dy,
+                            cursor: self.last_zoom_cursor,
+                        });
+                    } else {
+                        actions.extend(self.pinch_fsm.push(
+                            mag,
+                            self.last_zoom_cursor,
+                            timestamp_ms,
+                            self.last_zoom_end_delay_ms,
+                        ));
+                    }
                 }
 
                 if let Some((dx, dy, cursor)) =
@@ -475,9 +662,9 @@ mod tests {
     }
 
     #[test]
-    fn cmd_scroll_triggers_pinch_magnify_independently() {
+    fn cmd_scroll_uses_ctrl_wheel_in_ponzu_and_pinch_in_preview() {
         let mut engine = DetentEngine::new(Config::default(), true);
-        let actions = engine.handle_input(InputEvent::Wheel {
+        let ponzu_actions = engine.handle_input(InputEvent::Wheel {
             source: WheelSource::MainWheel,
             delta_x: 0.0,
             delta_y: 4.0,
@@ -487,19 +674,112 @@ mod tests {
                 ..Default::default()
             },
             app: AppContext {
-                bundle_id: Some("com.ponzu.Ponzu".into()),
+                bundle_id: Some("design.ponzu.app".into()),
                 ..Default::default()
             },
             cursor: (700.0, 400.0),
             timestamp_ms: 1000,
         });
-        assert_eq!(actions.len(), 2);
+        assert_eq!(ponzu_actions.len(), 1);
         assert!(matches!(
-            actions[1],
+            ponzu_actions[0],
+            OutputAction::CtrlWheelZoom { dy, .. } if dy > 0.0
+        ));
+
+        let preview_actions = engine.handle_input(InputEvent::Wheel {
+            source: WheelSource::MainWheel,
+            delta_x: 0.0,
+            delta_y: 4.0,
+            hi_res: true,
+            modifiers: Modifiers {
+                cmd: true,
+                ..Default::default()
+            },
+            app: AppContext {
+                bundle_id: Some("com.apple.Preview".into()),
+                ..Default::default()
+            },
+            cursor: (700.0, 400.0),
+            timestamp_ms: 1200,
+        });
+        assert_eq!(preview_actions.len(), 1);
+        assert!(matches!(
+            preview_actions[0],
             OutputAction::PinchZoom {
                 phase: GesturePhase::Began,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn gesture_button_clicks_mission_control_and_drags_dock_swipe() {
+        let mut engine = DetentEngine::new(Config::default(), true);
+        let app = AppContext {
+            bundle_id: Some("design.ponzu.app".into()),
+            ..Default::default()
+        };
+
+        // Click without dragging -> Mission Control
+        assert!(
+            engine
+                .handle_input(InputEvent::GestureButton {
+                    pressed: true,
+                    app: app.clone(),
+                    cursor: (500.0, 500.0),
+                    timestamp_ms: 1000,
+                })
+                .is_empty()
+        );
+        let click = engine.handle_input(InputEvent::GestureButton {
+            pressed: false,
+            app: app.clone(),
+            cursor: (500.0, 500.0),
+            timestamp_ms: 1120,
+        });
+        assert_eq!(
+            click,
+            vec![OutputAction::SystemGesture {
+                action: GestureAction::MissionControl
+            }]
+        );
+
+        // Hold + drag up -> vertical DockSwipe (Began -> Changed -> Ended)
+        engine.handle_input(InputEvent::GestureButton {
+            pressed: true,
+            app: app.clone(),
+            cursor: (500.0, 500.0),
+            timestamp_ms: 2000,
+        });
+        let began = engine.handle_input(InputEvent::PointerMove {
+            dx: 0.0,
+            dy: -30.0,
+            app: app.clone(),
+            cursor: (500.0, 470.0),
+            timestamp_ms: 2020,
+        });
+        assert!(matches!(
+            began.first(),
+            Some(OutputAction::DockSwipe {
+                axis: DockSwipeAxis::Vertical,
+                phase: GesturePhase::Began,
+                delta,
+                ..
+            }) if *delta < 0.0
+        ));
+        let ended = engine.handle_input(InputEvent::GestureButton {
+            pressed: false,
+            app,
+            cursor: (500.0, 420.0),
+            timestamp_ms: 2150,
+        });
+        assert!(matches!(
+            ended.first(),
+            Some(OutputAction::DockSwipe {
+                axis: DockSwipeAxis::Vertical,
+                phase: GesturePhase::Ended,
+                ..
+            })
         ));
     }
 }

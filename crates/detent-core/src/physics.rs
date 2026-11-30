@@ -180,14 +180,20 @@ impl ZoomIntegrator {
             self.remaining = 0.0;
         }
 
-        let unit = if hi_res { 0.032 } else { 0.045 };
+        let unit = if hi_res { 0.016 } else { 0.022 };
+        let mag_in = directed.abs();
+        let compressed = if mag_in <= 4.0 {
+            mag_in
+        } else {
+            4.0 + (mag_in - 4.0).powf(0.65)
+        } * directed.signum();
         let accel = (1.0
             + ((cfg.acceleration - 1.0).max(0.0) * (self.smoothed_rate_hz / 50.0).min(2.0)))
         .clamp(1.0, 2.2);
         let shift_mult = if shift_held { cfg.shift_boost } else { 1.0 };
 
-        let impulse = (directed * unit * cfg.gain * accel * shift_mult).clamp(-0.6, 0.6);
-        self.remaining = (self.remaining + impulse).clamp(-1.5, 1.5);
+        let impulse = (compressed * unit * cfg.gain * accel * shift_mult).clamp(-0.25, 0.25);
+        self.remaining = (self.remaining + impulse).clamp(-0.9, 0.9);
     }
 
     pub fn step(&mut self, dt_ms: f64) -> Option<f64> {

@@ -31,6 +31,9 @@ pub const FEATURE_SMARTSHIFT: u16 = 0x2110;
 pub const FEATURE_SMARTSHIFT_ENHANCED: u16 = 0x2111;
 pub const FEATURE_HIRES_WHEEL: u16 = 0x2121;
 pub const FEATURE_THUMB_WHEEL: u16 = 0x2150;
+pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
+/// Logitech MX Master 3 / 3S flat thumb gesture button CID (`195`).
+pub const CID_GESTURE_BUTTON: u16 = 0x00C3;
 
 #[derive(Debug, Error)]
 pub enum HidError {
@@ -93,6 +96,7 @@ pub struct FeatureTable {
     pub smartshift: Option<u8>,
     pub hires_wheel: Option<u8>,
     pub thumb_wheel: Option<u8>,
+    pub reprog_controls: Option<u8>,
 }
 
 /// Metadata discovered by probing a HID++ 2.0 device slot or Bolt receiver pairing table.
@@ -155,6 +159,9 @@ pub enum HidppEvent {
         /// Single tap event, if supported.
         single_tap: bool,
     },
+    /// Diverted programmable button state change (`0x1B04`, fn `0x00`).
+    /// Contains up to 4 currently held control IDs (`0` = empty slot).
+    DivertedButtons { device_index: u8, cids: [u16; 4] },
 }
 
 /// Pure HID++ 2.0 packet builder and session controller.
@@ -378,6 +385,13 @@ impl HidppClient {
             thumb_wheel: Self::get_feature_index(transport, device_index, FEATURE_THUMB_WHEEL)
                 .ok()
                 .flatten(),
+            reprog_controls: Self::get_feature_index(
+                transport,
+                device_index,
+                FEATURE_REPROG_CONTROLS_V4,
+            )
+            .ok()
+            .flatten(),
         };
 
         let (name, device_type) = if let Some(name_idx) = features.device_name {
@@ -507,6 +521,25 @@ impl HidppClient {
             )?;
         }
 
+        // ReprogControlsV4 (0x1B04): fn 0x03 = setCidReporting(cid_hi, cid_lo, flags, remap_hi, remap_lo)
+        // flags: bit 0 = divert, bit 1 = dvalid -> 0x03 diverts CID 0x00C3 (thumb gesture button), 0x02 restores it.
+        if let Some(idx) = device.features.reprog_controls {
+            let divert_flags: u8 = if cfg.divert_gesture_button {
+                0x03
+            } else {
+                0x02
+            };
+            let cid = CID_GESTURE_BUTTON.to_be_bytes();
+            let _ = Self::request(
+                transport,
+                device.device_index,
+                idx,
+                0x03,
+                &[cid[0], cid[1], divert_flags, 0x00, 0x00],
+                250,
+            );
+        }
+
         Ok(())
     }
 
@@ -560,6 +593,17 @@ impl HidppClient {
 
     /// Revert diverted hardware state cleanly on daemon shutdown so native OS scroll always works.
     pub fn release_device(transport: &dyn HidTransport, device: &ProbedDevice) {
+        if let Some(idx) = device.features.reprog_controls {
+            let cid = CID_GESTURE_BUTTON.to_be_bytes();
+            let _ = Self::request(
+                transport,
+                device.device_index,
+                idx,
+                0x03,
+                &[cid[0], cid[1], 0x02, 0x00, 0x00],
+                150,
+            );
+        }
         if let Some(idx) = device.features.thumb_wheel {
             let _ = Self::request(
                 transport,
@@ -576,7 +620,11 @@ impl HidppClient {
     }
 
     /// Decode an incoming asynchronous HID++ notification packet.
-    pub fn parse_notification(report: &[u8], thumb_feature_idx: Option<u8>) -> Option<HidppEvent> {
+    pub fn parse_notification(
+        report: &[u8],
+        thumb_feature_idx: Option<u8>,
+        reprog_feature_idx: Option<u8>,
+    ) -> Option<HidppEvent> {
         if report.len() < SHORT_REPORT_LEN {
             return None;
         }
@@ -598,14 +646,14 @@ impl HidppClient {
             });
         }
 
-        // Diverted ThumbWheel (0x2150) rotation notification (fn 0x00)
+        // Diverted ThumbWheel (0x2150) rotation notification (fn 0x00) — accepts both 7-byte short & 20-byte long
         if let Some(idx) = thumb_feature_idx
             && sub_id == idx
             && (report[3] >> 4) == 0x00
-            && report.len() >= 9
+            && report.len() >= 6
         {
             let delta = i16::from_be_bytes([report[4], report[5]]);
-            let flags = report[8];
+            let flags = if report.len() >= 9 { report[8] } else { 0 };
             let touch = (flags & 0x02) != 0;
             let single_tap = (flags & 0x08) != 0;
             return Some(HidppEvent::ThumbWheel {
@@ -614,6 +662,22 @@ impl HidppClient {
                 touch,
                 single_tap,
             });
+        }
+
+        // Diverted ReprogControlsV4 (0x1B04) button event (fn 0x00): up to 4 big-endian u16 CIDs
+        if let Some(idx) = reprog_feature_idx
+            && sub_id == idx
+            && (report[3] >> 4) == 0x00
+            && report.len() >= 6
+        {
+            let mut cids = [0u16; 4];
+            for (i, slot) in cids.iter_mut().enumerate() {
+                let off = 4 + i * 2;
+                if off + 1 < report.len() {
+                    *slot = u16::from_be_bytes([report[off], report[off + 1]]);
+                }
+            }
+            return Some(HidppEvent::DivertedButtons { device_index, cids });
         }
 
         None
@@ -690,7 +754,7 @@ mod tests {
         thumb_pkt[5] = bytes[1];
         thumb_pkt[8] = 0x02; // touch active
 
-        let ev = HidppClient::parse_notification(&thumb_pkt, Some(15));
+        let ev = HidppClient::parse_notification(&thumb_pkt, Some(15), Some(9));
         assert_eq!(
             ev,
             Some(HidppEvent::ThumbWheel {
@@ -703,8 +767,23 @@ mod tests {
 
         let connect_pkt = [REPORT_ID_SHORT, 1, 0x41, 0x04, 0x02, 0x34, 0xB0];
         assert_eq!(
-            HidppClient::parse_notification(&connect_pkt, Some(15)),
+            HidppClient::parse_notification(&connect_pkt, Some(15), Some(9)),
             Some(HidppEvent::DeviceConnected { device_index: 1 })
+        );
+
+        let mut btn_pkt = [0u8; 20];
+        btn_pkt[0] = REPORT_ID_LONG;
+        btn_pkt[1] = 2;
+        btn_pkt[2] = 9;
+        btn_pkt[3] = 0x00;
+        btn_pkt[4] = 0x00;
+        btn_pkt[5] = 0xC3;
+        assert_eq!(
+            HidppClient::parse_notification(&btn_pkt, Some(15), Some(9)),
+            Some(HidppEvent::DivertedButtons {
+                device_index: 2,
+                cids: [CID_GESTURE_BUTTON, 0, 0, 0],
+            })
         );
     }
 }
