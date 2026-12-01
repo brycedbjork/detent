@@ -120,6 +120,7 @@ struct UinputSetup {
 }
 
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
+static HIDPP_HIRES_ARMED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     STOP_FLAG.store(true, Ordering::SeqCst);
@@ -906,8 +907,61 @@ struct EvdevNode {
     path: PathBuf,
     name: String,
     vendor: u16,
+    hid_driver: Option<String>,
     is_mouse: bool,
     is_keyboard: bool,
+}
+
+fn read_evdev_hid_driver(dev_dir: &Path) -> Option<String> {
+    // Walk up from /sys/class/input/eventN/device -> .../0003:046D:C548.xxxx/driver
+    let resolved = fs::canonicalize(dev_dir).ok()?;
+    for ancestor in resolved.ancestors().take(4) {
+        let drv_link = ancestor.join("driver");
+        if let Ok(target) = fs::read_link(&drv_link)
+            && let Some(name) = target.file_name().and_then(|s| s.to_str())
+            && (name.starts_with("hid-") || name.contains("hidpp") || name.contains("logitech"))
+        {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+fn kernel_driver_handles_hires(driver: Option<&str>) -> bool {
+    driver.is_some_and(|d| d.contains("hidpp"))
+}
+
+/// Normalize Linux evdev vertical wheel counts (`REL_WHEEL_HI_RES`, or `REL_WHEEL * 120`) into
+/// `(engine_delta_y, hi_res, normalized_v120)`.
+///
+/// Under Linux `hid-logitech-hidpp` (`kernel_handles_hires = true`), 1 full detent = `120` and
+/// each 8x hi-res micro-tick = `15`. Under `hid-generic` (e.g. Logi Bolt receivers without kernel
+/// HID++ takeover), the kernel does not know HID++ `0x2121` 8x hi-res mode is active and reports
+/// every 1/8th micro-tick as `120` (8x inflated). Dividing by 8 when `hidpp_hires_armed && !kernel_handles_hires`
+/// makes both kernel drivers produce identical calibrated feel (~25px per full detent and ~3.1px
+/// per 1/8th micro-tick at `base_speed = 0.35`, matching macOS `FixedPtDeltaAxis1`).
+fn scale_linux_wheel_delta(
+    pending_wheel_hi: i32,
+    pending_wheel_lo: i32,
+    hidpp_hires_armed: bool,
+    kernel_handles_hires: bool,
+) -> (f64, bool, f64) {
+    let v_hi = if pending_wheel_hi != 0 {
+        pending_wheel_hi
+    } else {
+        pending_wheel_lo * 120
+    };
+    if v_hi == 0 {
+        return (0.0, false, 0.0);
+    }
+    let hid_generic_unscaled_hires = hidpp_hires_armed && !kernel_handles_hires;
+    let normalized_v120 = if hid_generic_unscaled_hires {
+        (v_hi as f64) / 8.0
+    } else {
+        v_hi as f64
+    };
+    let hi_res = kernel_handles_hires || hid_generic_unscaled_hires;
+    (normalized_v120 / 7.5, hi_res, normalized_v120)
 }
 
 fn scan_evdev_nodes() -> Vec<EvdevNode> {
@@ -958,10 +1012,16 @@ fn scan_evdev_nodes() -> Vec<EvdevNode> {
         let is_keyboard = has_key && parse_cap_bit(&key_cap, KEY_LEFTCTRL as usize);
 
         if is_mouse || is_keyboard {
+            let hid_driver = if is_mouse {
+                read_evdev_hid_driver(&dev_dir)
+            } else {
+                None
+            };
             nodes.push(EvdevNode {
                 path: PathBuf::from("/dev/input").join(s),
                 name,
                 vendor,
+                hid_driver,
                 is_mouse,
                 is_keyboard,
             });
@@ -1057,7 +1117,7 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
             "/dev/uinput is not writable by current user".into()
         },
         hint: (!uinput_ok).then(|| {
-            "Install scripts/install-linux.sh (99-detent.rules udev rule + `input` group).".into()
+            "Install scripts/install-linux.sh (70-detent.rules udev rule + `input` group).".into()
         }),
     });
 
@@ -1089,7 +1149,7 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
             )
         },
         hint: (!hid_nodes.is_empty() && !hid_writable).then(|| {
-            "Install 99-detent.rules with TAG+=\"uaccess\" for Logitech HID++ /dev/hidraw*.".into()
+            "Install 70-detent.rules with TAG+=\"uaccess\" for Logitech HID++ /dev/hidraw*.".into()
         }),
     });
 
@@ -1121,7 +1181,7 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
             )
         },
         hint: (!mice.is_empty() && !mouse_readable).then(|| {
-            "Add user to `input` group and apply 99-detent.rules (`udevadm trigger`).".into()
+            "Add user to `input` group and apply 70-detent.rules (`udevadm trigger`).".into()
         }),
     });
 
@@ -1203,6 +1263,10 @@ pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, Platf
                 {
                     HidppClient::apply_config(&transport, &dev, &cfg.device)
                         .map_err(|e| PlatformError::Runtime(e.to_string()))?;
+                    HIDPP_HIRES_ARMED.store(
+                        cfg.device.hi_res_wheel && dev.features.hires_wheel.is_some(),
+                        Ordering::SeqCst,
+                    );
                     return Ok(Some(dev));
                 }
             }
@@ -1235,6 +1299,10 @@ fn init_hidpp_on_transport(
                 if let Err(e) = HidppClient::apply_config(transport, &dev, &cfg.device) {
                     warn!("HID++ apply failed on {}: {e}", dev.name);
                 } else {
+                    HIDPP_HIRES_ARMED.store(
+                        cfg.device.hi_res_wheel && dev.features.hires_wheel.is_some(),
+                        Ordering::SeqCst,
+                    );
                     info!(
                         "Configured Linux HID++ device {} (slot {}, battery {:?}%, hires={:?}, thumb={:?}, reprog={:?})",
                         dev.name,
@@ -1263,6 +1331,7 @@ pub fn run_daemon(
     opts: RunOptions,
 ) -> Result<(), PlatformError> {
     STOP_FLAG.store(false, Ordering::SeqCst);
+    HIDPP_HIRES_ARMED.store(false, Ordering::SeqCst);
     unsafe {
         libc::signal(
             libc::SIGTERM,
@@ -1492,6 +1561,7 @@ pub fn run_daemon(
                                 }
                                 HidppEvent::DeviceDisconnected { device_index } => {
                                     info!("HID++ device slot {device_index} went to sleep");
+                                    HIDPP_HIRES_ARMED.store(false, Ordering::SeqCst);
                                     gesture_held = false;
                                 }
                                 HidppEvent::ThumbWheel { delta, .. } if delta != 0 => {
@@ -1555,6 +1625,7 @@ pub fn run_daemon(
                         Ok(_) | Err(HidError::Timeout(_)) => {}
                         Err(e) => {
                             warn!("HID++ receiver disconnected ({e}); waiting for reconnect");
+                            HIDPP_HIRES_ARMED.store(false, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -1569,6 +1640,7 @@ pub fn run_daemon(
                     if let Ok(sync_tx) = SyncHidrawTransport::open(&hid_path) {
                         HidppClient::release_device(&sync_tx, dev);
                     }
+                    HIDPP_HIRES_ARMED.store(false, Ordering::SeqCst);
                 }
             }
         })
@@ -1609,10 +1681,13 @@ pub fn run_daemon(
             thread::sleep(Duration::from_secs(1));
             continue;
         }
+        let mut kernel_handles_hires = kernel_driver_handles_hires(target.hid_driver.as_deref());
         info!(
-            "Grabbed physical mouse {} ({})",
+            "Grabbed physical mouse {} ({}, driver={}, kernel_hires={})",
             target.name,
-            target.path.display()
+            target.path.display(),
+            target.hid_driver.as_deref().unwrap_or("unknown"),
+            kernel_handles_hires,
         );
 
         let mut pending_x: i32 = 0;
@@ -1783,16 +1858,19 @@ pub fn run_daemon(
                         }
 
                         // 2. Vertical scroll wheel
-                        let v_hi = if pending_wheel_hi != 0 {
-                            pending_wheel_hi
-                        } else {
-                            pending_wheel_lo * 120
-                        };
-                        let v_is_hires = pending_wheel_hi != 0 && pending_wheel_hi.abs() < 120;
+                        if pending_wheel_hi != 0 && (pending_wheel_hi % 120) != 0 {
+                            kernel_handles_hires = true;
+                        }
+                        let (scaled_dy, v_is_hires, normalized_v120) = scale_linux_wheel_delta(
+                            pending_wheel_hi,
+                            pending_wheel_lo,
+                            HIDPP_HIRES_ARMED.load(Ordering::SeqCst),
+                            kernel_handles_hires,
+                        );
                         pending_wheel_hi = 0;
                         pending_wheel_lo = 0;
 
-                        if v_hi != 0 {
+                        if scaled_dy != 0.0 {
                             // If mouse woke from light idle while HID++ hadn't armed features yet, trigger re-probe
                             if active_device_out
                                 .lock()
@@ -1804,9 +1882,6 @@ pub fn run_daemon(
                             }
                             let app = hypr.active_app();
                             let mods = modifiers_from_bits(mod_bits.load(Ordering::SeqCst));
-                            // Scale raw Linux value120 counts (15 per 8x micro-tick, 120 per detent)
-                            // to match calibrated DetentEngine impulse units (~54px per full detent at 0.35x)
-                            let scaled_dy = (v_hi as f64) / 3.5;
                             let (actions, needs_tick, paused) = {
                                 let mut eng = engine.lock().unwrap();
                                 if eng.is_paused() {
@@ -1830,7 +1905,7 @@ pub fn run_daemon(
                                     vmouse
                                         .lock()
                                         .unwrap()
-                                        .emit_smooth_scroll(0.0, (v_hi as f64) / 1.2);
+                                        .emit_smooth_scroll(0.0, normalized_v120 / 1.2);
                                 }
                             } else {
                                 if !actions.is_empty() {
@@ -1913,4 +1988,50 @@ pub fn run_daemon(
     let _ = kbd_handle.join();
     let _ = hid_handle.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hid_generic_and_hidpp_drivers_scale_identically() {
+        // Under hid-generic with HID++ 0x2121 8x hi-res armed, 1 micro-tick reports REL_WHEEL_HI_RES = 120.
+        let (dy_generic, hires_generic, v120_generic) =
+            scale_linux_wheel_delta(120, 1, true, false);
+        // Under hid-logitech-hidpp, 1 micro-tick reports REL_WHEEL_HI_RES = 15.
+        let (dy_hidpp, hires_hidpp, v120_hidpp) = scale_linux_wheel_delta(15, 0, true, true);
+
+        assert!(hires_generic);
+        assert!(hires_hidpp);
+        assert!((dy_generic - 2.0).abs() < 1e-9);
+        assert!((dy_hidpp - 2.0).abs() < 1e-9);
+        assert!((v120_generic - 15.0).abs() < 1e-9);
+        assert!((v120_hidpp - 15.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hidpp_driver_full_detent_not_double_divided() {
+        // 8 micro-ticks in a single frame under hid-logitech-hidpp = 120 (1 full detent).
+        let (dy, hires, v120) = scale_linux_wheel_delta(120, 1, true, true);
+        assert!(hires);
+        assert!((v120 - 120.0).abs() < 1e-9);
+        assert!((dy - 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn standard_non_hires_mouse_scales_one_detent() {
+        let (dy, hires, v120) = scale_linux_wheel_delta(120, 1, false, false);
+        assert!(!hires);
+        assert!((v120 - 120.0).abs() < 1e-9);
+        assert!((dy - 16.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn kernel_driver_detection() {
+        assert!(!kernel_driver_handles_hires(Some("hid-generic")));
+        assert!(!kernel_driver_handles_hires(None));
+        assert!(kernel_driver_handles_hires(Some("logitech-hidpp-device")));
+        assert!(kernel_driver_handles_hires(Some("hid-logitech-hidpp")));
+    }
 }
