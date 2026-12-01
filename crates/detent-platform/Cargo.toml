@@ -10,8 +10,12 @@ description = "Cross-platform OS backends for detent (macOS IOKit/CGEventTap/CVD
 [dependencies]
 detent-core = { path = "../detent-core" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1.2"

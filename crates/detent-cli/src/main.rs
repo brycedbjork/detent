@@ -234,6 +234,8 @@ impl DaemonControl for RuntimeControl {
     fn request_quit(&self) {
         #[cfg(target_os = "macos")]
         detent_platform::macos::request_stop();
+        #[cfg(target_os = "linux")]
+        detent_platform::linux::request_stop();
     }
 }
 
@@ -542,6 +544,7 @@ fn main() -> Result<()> {
             let (mut cfg, _) = store.load_or_default()?;
             cfg.device.hi_res_wheel = false;
             cfg.device.divert_thumb = false;
+            cfg.device.divert_gesture_button = false;
             cfg.device.wheel_mode = WheelMode::Ratchet;
             let dev = detent_platform::apply_hardware_config(&cfg)?;
             println!(

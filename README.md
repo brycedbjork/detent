@@ -38,11 +38,19 @@ detent run
 
 ### macOS App Bundle & Auto-Start (Recommended)
 
-macOS ties Accessibility and Input Monitoring trust to a signed bundle identity. To keep permissions stable across rebuilds:
+macOS ties Accessibility (renamed **Device Control and Data Access** in macOS 27) and Input Monitoring trust to a signed bundle identity. To keep permissions stable across rebuilds:
 
 ```bash
 ./scripts/bundle-macos.sh
 ./scripts/install-launchagent.sh
+```
+
+### Linux (Arch / Omarchy / Hyprland / Wayland / X11)
+
+Install the udev rules (`/dev/uinput`, Logitech `/dev/hidraw*`, `/dev/input/event*` with `TAG+="uaccess"`) and systemd user service:
+
+```bash
+./scripts/install-linux.sh
 ```
 
 ## Agent-Native CLI
@@ -66,7 +74,7 @@ macOS ties Accessibility and Input Monitoring trust to a signed bundle identity.
 | Platform | HID++ 2.0 | Input Hook & Smooth Injection | Active App Resolver | Minimal Tray Icon | Status |
 | --- | --- | --- | --- | --- | --- |
 | **macOS** | `IOHIDManager` (`0xFF00/0x01`) | `CGEventTap` + 120Hz `CVDisplayLink` + `NSEventTypeMagnify` / `FluidTouchGesture` | `NSWorkspace` PID map + wake observer | Native `NSStatusItem` | **Full v1** |
-| **Linux** | `/dev/hidraw*` sysfs + `hidraw` I/O | `evdev` + `uinput` virtual hi-res wheel/touchpad | Hyprland / Sway / X11 window resolver | StatusNotifierItem (`SNI`) | **Core + HID++ probe + backend scaffold** |
+| **Linux** | `/dev/hidraw*` (`0xFF00`/`0xFF43` + `poll`) | `evdev` (`EVIOCGRAB` mice only) + `/dev/uinput` 120Hz `REL_WHEEL_HI_RES` | Hyprland IPC `.socket.sock` + workspace gestures | Headless (`systemd --user`) | **Full v1** |
 | **Windows** | Win32 HID (`SetupAPI` / `HidD`) | `WH_MOUSE_LL` + `RAWINPUT` + `SendInput` | `GetForegroundWindow` + exe name | `Shell_NotifyIconW` | **Core + backend scaffold** |
 
 ## Config Location

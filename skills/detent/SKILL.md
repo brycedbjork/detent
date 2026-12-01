@@ -15,7 +15,7 @@ description: Configure, tune, diagnose, and operate the detent cross-platform mo
    detent devices --json
    ```
    Check for:
-   - Missing OS permissions (macOS Accessibility / Input Monitoring, Linux `/dev/uinput` or `hidraw` udev rules).
+   - Missing OS permissions (macOS Accessibility — renamed **Device Control and Data Access** in macOS 27 — & Input Monitoring; Linux `/dev/uinput`, `/dev/hidraw*`, and `/dev/input/event*` via `scripts/install-linux.sh`).
    - Conflicting mouse utilities running simultaneously (BetterMouse, Logi Options+, LinearMouse, Mos, Solaar, MessagesThumbSwipe) — warn the user before starting `detent run` so two event taps don't fight each other.
    - Co-resident Bolt receiver devices (e.g., an MX Mechanical keyboard on the same receiver) — verify `device.match_product` targets only the mouse.
 
@@ -41,12 +41,20 @@ description: Configure, tune, diagnose, and operate the detent cross-platform mo
 
 ## Common Tuning Recipes
 
-### "Cmd+Scroll / Ctrl+Scroll zoom is too slow (or too fast)"
-Unlike BetterMouse, `detent` decouples `[zoom]` from `[vertical]`. Adjust `zoom.gain` (default `1.45`) or `zoom.acceleration` without touching `[vertical]`:
+### "Cmd+Scroll / Ctrl+Scroll zoom is too slow (or isn't zooming in Electron/web apps)"
+Unlike BetterMouse, `detent` decouples `[zoom]` from `[vertical]` and supports `zoom.method = "auto" | "ctrl_wheel" | "pinch"`. In `"auto"` mode, Electron/Chromium/web canvases (Ponzu, Figma, browsers) receive smooth continuous `Ctrl+Scroll` with zero deadzone, while native Apple apps (Preview, Photos, Maps, Safari) receive native `Magnify` pinch. Adjust `zoom.gain` without touching `[vertical]`:
 ```bash
-detent config set zoom.gain 1.8
+detent config set zoom.gain 0.75
+detent config set zoom.method ctrl_wheel
 ```
-For app-specific zoom speed (e.g. faster on infinite canvases like Ponzu or Figma), set `zoom_gain` under that `[[apps]]` entry.
+For app-specific zoom speed (e.g. on infinite canvases like Ponzu or Figma), set `zoom_gain` and/or `zoom_method` under that `[[apps]]` entry.
+
+### "Flat thumb gesture button (MX Master 3S CID 0x00C3)"
+Configure `[gesture_button]` for click (`mission_control`, `app_expose`, `show_desktop`, `none`) and hold+drag (`sensitivity`, `natural`, `drag_threshold_px`, `freeze_cursor`). On macOS it drives Mission Control, App Exposé, and Space switching; on Linux Hyprland it dispatches workspace switching and scratchpad toggles via Hyprland IPC.
+```bash
+detent config set gesture_button.natural false
+detent config set gesture_button.sensitivity 1.2
+```
 
 ### "Thumb wheel should pan smoothly on canvases, but swipe-to-reply in Messages / Mail"
 Set global `[thumb] mode = "smooth_pan"` and add a per-app override:
