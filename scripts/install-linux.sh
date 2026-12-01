@@ -8,7 +8,8 @@ set -euo pipefail
 BIN_PATH="${DETENT_BIN:-$HOME/.local/bin/detent}"
 SERVICE_DIR="$HOME/.config/systemd/user"
 SERVICE_PATH="$SERVICE_DIR/detent.service"
-UDEV_RULE="/etc/udev/rules.d/99-detent.rules"
+# Must be numbered < 73 so systemd's 73-seat-late.rules applies TAG+="uaccess" ACLs immediately
+UDEV_RULE="/etc/udev/rules.d/70-detent.rules"
 
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Error: detent binary not found at $BIN_PATH" >&2
@@ -16,6 +17,7 @@ if [[ ! -x "$BIN_PATH" ]]; then
 fi
 
 echo "==> Installing udev rule $UDEV_RULE (requires sudo)..."
+sudo rm -f /etc/udev/rules.d/99-detent.rules
 sudo tee "$UDEV_RULE" >/dev/null <<'RULE'
 # detent: grant active desktop user + input group access to uinput, evdev, and Logitech HID++ hidraw
 KERNEL=="uinput", SUBSYSTEM=="misc", OPTIONS+="static_node=uinput", MODE="0660", GROUP="input", TAG+="uaccess"
@@ -30,9 +32,9 @@ echo "uinput" | sudo tee /etc/modules-load.d/detent-uinput.conf >/dev/null
 echo "==> Adding $USER to input group & reloading udev rules..."
 sudo usermod -aG input "$USER"
 sudo udevadm control --reload-rules
-sudo udevadm trigger --subsystem-match=misc --sysname-match=uinput
-sudo udevadm trigger --subsystem-match=hidraw
-sudo udevadm trigger --subsystem-match=input
+sudo udevadm trigger --action=change --subsystem-match=misc --sysname-match=uinput
+sudo udevadm trigger --action=change --subsystem-match=hidraw
+sudo udevadm trigger --action=change --subsystem-match=input
 if command -v setfacl >/dev/null 2>&1; then
   sudo setfacl -m "u:${USER}:rw" /dev/uinput || true
 fi
@@ -55,7 +57,8 @@ WantedBy=default.target
 EOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now detent.service
+systemctl --user enable detent.service
+systemctl --user restart detent.service
 sleep 1
 systemctl --user --no-pager status detent.service || true
 "$BIN_PATH" doctor
