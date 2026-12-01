@@ -277,8 +277,9 @@ fn matches_hidpp_reply(report: &[u8], expect_dev: u8, expect_feat: u8, expect_sw
     let feat = report[2];
     let sw = report[3] & 0x0F;
     let is_err = feat == 0xFF || feat == 0x8F;
-    let is_bolt_reg =
-        expect_dev == 0xFF && (expect_feat == 0x83 || expect_feat == 0x81) && dev == 0xFF;
+    let is_bolt_reg = expect_dev == 0xFF
+        && (expect_feat == 0x80 || expect_feat == 0x81 || expect_feat == 0x83)
+        && dev == 0xFF;
     if is_bolt_reg {
         feat == expect_feat || is_err
     } else {
@@ -706,11 +707,15 @@ impl VirtualMouse {
         }
 
         if dx_px != 0.0 {
-            if self.h_hi_carry != 0.0 && self.h_hi_carry.signum() != dx_px.signum() {
+            // Linux libinput/Wayland REL_HWHEEL_HI_RES > 0 scrolls right (DOM deltaX > 0,
+            // moving canvas left), opposite to macOS CGEvent PointDeltaAxis2 > 0.
+            // Negating here keeps MiddlePan and ThumbWheel 1:1 with macOS in both X and Y.
+            let linux_dx = -dx_px;
+            if self.h_hi_carry != 0.0 && self.h_hi_carry.signum() != linux_dx.signum() {
                 self.h_hi_carry = 0.0;
                 self.h_detent_accum = 0;
             }
-            let total = self.h_hi_carry + dx_px * 1.2;
+            let total = self.h_hi_carry + linux_dx * 1.2;
             let hi = total.round() as i32;
             self.h_hi_carry = total - hi as f64;
             if hi != 0 {
@@ -1020,6 +1025,7 @@ pub fn probe_devices() -> Result<DiscoveredDevices, PlatformError> {
     for (path, info) in nodes {
         receivers.push(info);
         if let Ok(transport) = SyncHidrawTransport::open(&path) {
+            enable_bolt_notifications(&transport);
             for slot in [1u8, 2, 3, 4, 5, 6, 0xFF] {
                 if let Ok(Some(dev)) = HidppClient::probe_slot(&transport, slot) {
                     hidpp_devices.push(dev);
@@ -1190,6 +1196,7 @@ fn detect_linux_conflicts() -> Vec<String> {
 pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, PlatformError> {
     for (path, _) in find_logitech_hidraw_paths() {
         if let Ok(transport) = SyncHidrawTransport::open(&path) {
+            enable_bolt_notifications(&transport);
             for slot in [1u8, 2, 3, 4, 5, 6, 0xFF] {
                 if let Ok(Some(dev)) = HidppClient::probe_slot(&transport, slot)
                     && dev.matches_target(&cfg.device)
@@ -1204,28 +1211,46 @@ pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, Platf
     Ok(None)
 }
 
+fn enable_bolt_notifications(transport: &dyn HidTransport) {
+    // HID++ 1.0 SET_REGISTER 0x00: bit 0 (wireless notifications) | bit 3 (software present) = 0x09.
+    // On Linux hid-generic, Logi Bolt receivers default to 0x00 and drop/silence slot 1..6 packets
+    // until wireless notifications are enabled.
+    let enable_pkt = [0x10u8, 0xFF, 0x80, 0x00, 0x00, 0x09, 0x00];
+    let _ = transport.send_and_recv(&enable_pkt, 150);
+}
+
 fn init_hidpp_on_transport(
     transport: &AsyncHidrawTransport,
     engine: &Arc<Mutex<DetentEngine>>,
     active_device_out: &Arc<Mutex<Option<ProbedDevice>>>,
     dry_run: bool,
 ) {
+    enable_bolt_notifications(transport);
     let cfg = engine.lock().unwrap().config_snapshot();
     for slot in [1u8, 2, 3, 4, 5, 6, 0xFF] {
         if let Ok(Some(dev)) = HidppClient::probe_slot(transport, slot)
             && dev.matches_target(&cfg.device)
         {
-            if !dry_run {
+            if !dry_run && dev.awake {
                 if let Err(e) = HidppClient::apply_config(transport, &dev, &cfg.device) {
                     warn!("HID++ apply failed on {}: {e}", dev.name);
                 } else {
                     info!(
-                        "Configured Linux HID++ device {} (slot {}, battery {:?}%)",
-                        dev.name, dev.device_index, dev.battery_percent
+                        "Configured Linux HID++ device {} (slot {}, battery {:?}%, hires={:?}, thumb={:?}, reprog={:?})",
+                        dev.name,
+                        dev.device_index,
+                        dev.battery_percent,
+                        dev.features.hires_wheel,
+                        dev.features.thumb_wheel,
+                        dev.features.reprog_controls
                     );
                 }
             }
-            *active_device_out.lock().unwrap() = Some(dev);
+            let mut guard = active_device_out.lock().unwrap();
+            // Never clobber an already-awake feature table with an asleep probe
+            if dev.awake || guard.as_ref().is_none_or(|prev| !prev.awake) {
+                *guard = Some(dev);
+            }
             return;
         }
     }
@@ -1253,6 +1278,7 @@ pub fn run_daemon(
     let hypr = Arc::new(HyprlandIpc::new());
     let mod_bits = Arc::new(AtomicU8::new(0));
     let tick_wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let hid_reprobe_req = Arc::new(AtomicBool::new(false));
 
     let wake_ticker = {
         let tw = Arc::clone(&tick_wake);
@@ -1393,10 +1419,12 @@ pub fn run_daemon(
         let hypr = Arc::clone(&hypr);
         let mod_bits = Arc::clone(&mod_bits);
         let active_device_out = Arc::clone(&active_device_out);
+        let reprobe_req = Arc::clone(&hid_reprobe_req);
         let wake = wake_ticker.clone();
         let dry_run = opts.dry_run;
         thread::spawn(move || {
             let mut gesture_held = false;
+            let mut last_reprobe = Instant::now() - Duration::from_secs(10);
             while !STOP_FLAG.load(Ordering::SeqCst) {
                 let paths = find_logitech_hidraw_paths();
                 let Some((hid_path, _)) = paths.into_iter().next() else {
@@ -1421,6 +1449,17 @@ pub fn run_daemon(
 
                 let mut buf = [0u8; 64];
                 while !STOP_FLAG.load(Ordering::SeqCst) {
+                    if reprobe_req.swap(false, Ordering::SeqCst)
+                        && last_reprobe.elapsed() > Duration::from_secs(4)
+                    {
+                        last_reprobe = Instant::now();
+                        let t = Arc::clone(&transport);
+                        let eng = Arc::clone(&engine);
+                        let dev_out = Arc::clone(&active_device_out);
+                        thread::spawn(move || {
+                            init_hidpp_on_transport(&t, &eng, &dev_out, dry_run);
+                        });
+                    }
                     match read_fd_with_timeout(transport.raw_fd(), &mut buf, 100) {
                         Ok(n) if n >= 7 => {
                             let pkt = &buf[..n];
@@ -1754,6 +1793,15 @@ pub fn run_daemon(
                         pending_wheel_lo = 0;
 
                         if v_hi != 0 {
+                            // If mouse woke from light idle while HID++ hadn't armed features yet, trigger re-probe
+                            if active_device_out
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_none_or(|d| !d.awake)
+                            {
+                                hid_reprobe_req.store(true, Ordering::SeqCst);
+                            }
                             let app = hypr.active_app();
                             let mods = modifiers_from_bits(mod_bits.load(Ordering::SeqCst));
                             // Scale raw Linux value120 counts (15 per 8x micro-tick, 120 per detent)
