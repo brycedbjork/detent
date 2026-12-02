@@ -931,6 +931,25 @@ fn kernel_driver_handles_hires(driver: Option<&str>) -> bool {
     driver.is_some_and(|d| d.contains("hidpp"))
 }
 
+fn slot_matches_active_device(active: Option<&ProbedDevice>, device_index: u8) -> bool {
+    active.is_some_and(|d| d.device_index == device_index)
+}
+
+fn should_ignore_other_slot_connect(
+    active: Option<&ProbedDevice>,
+    device_index: u8,
+    hi_res_requested: bool,
+    hi_res_armed: bool,
+) -> bool {
+    let Some(dev) = active else {
+        return false;
+    };
+    if dev.device_index == device_index || !dev.awake {
+        return false;
+    }
+    !hi_res_requested || dev.features.hires_wheel.is_none() || hi_res_armed
+}
+
 /// Normalize Linux evdev vertical wheel counts (`REL_WHEEL_HI_RES`, or `REL_WHEEL * 120`) into
 /// `(engine_delta_y, hi_res, normalized_v120)`.
 ///
@@ -1549,6 +1568,24 @@ pub fn run_daemon(
                             };
                             match ev {
                                 HidppEvent::DeviceConnected { device_index } => {
+                                    let hi_res_requested = engine
+                                        .lock()
+                                        .unwrap()
+                                        .config_snapshot()
+                                        .device
+                                        .hi_res_wheel;
+                                    let ignore_other = {
+                                        let guard = active_device_out.lock().unwrap();
+                                        should_ignore_other_slot_connect(
+                                            guard.as_ref(),
+                                            device_index,
+                                            hi_res_requested,
+                                            HIDPP_HIRES_ARMED.load(Ordering::SeqCst),
+                                        )
+                                    };
+                                    if ignore_other {
+                                        continue;
+                                    }
                                     info!(
                                         "HID++ device slot {device_index} reconnected — re-arming volatile settings"
                                     );
@@ -1560,9 +1597,15 @@ pub fn run_daemon(
                                     });
                                 }
                                 HidppEvent::DeviceDisconnected { device_index } => {
-                                    info!("HID++ device slot {device_index} went to sleep");
-                                    HIDPP_HIRES_ARMED.store(false, Ordering::SeqCst);
-                                    gesture_held = false;
+                                    let mut guard = active_device_out.lock().unwrap();
+                                    if slot_matches_active_device(guard.as_ref(), device_index) {
+                                        info!("HID++ device slot {device_index} went to sleep");
+                                        HIDPP_HIRES_ARMED.store(false, Ordering::SeqCst);
+                                        gesture_held = false;
+                                        if let Some(dev) = guard.as_mut() {
+                                            dev.awake = false;
+                                        }
+                                    }
                                 }
                                 HidppEvent::ThumbWheel { delta, .. } if delta != 0 => {
                                     let app = hypr.active_app();
@@ -1871,13 +1914,19 @@ pub fn run_daemon(
                         pending_wheel_lo = 0;
 
                         if scaled_dy != 0.0 {
-                            // If mouse woke from light idle while HID++ hadn't armed features yet, trigger re-probe
-                            if active_device_out
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .is_none_or(|d| !d.awake)
-                            {
+                            // If mouse woke from sleep/idle or hi-res flag isn't armed yet, trigger re-probe
+                            let needs_reprobe = {
+                                let hi_res_requested =
+                                    engine.lock().unwrap().config_snapshot().device.hi_res_wheel;
+                                let armed = HIDPP_HIRES_ARMED.load(Ordering::SeqCst);
+                                active_device_out.lock().unwrap().as_ref().is_none_or(|d| {
+                                    !d.awake
+                                        || (hi_res_requested
+                                            && d.features.hires_wheel.is_some()
+                                            && !armed)
+                                })
+                            };
+                            if needs_reprobe {
                                 hid_reprobe_req.store(true, Ordering::SeqCst);
                             }
                             let app = hypr.active_app();
@@ -2033,5 +2082,53 @@ mod tests {
         assert!(!kernel_driver_handles_hires(None));
         assert!(kernel_driver_handles_hires(Some("logitech-hidpp-device")));
         assert!(kernel_driver_handles_hires(Some("hid-logitech-hidpp")));
+    }
+
+    #[test]
+    fn bolt_other_slot_sleep_does_not_reset_active_mouse() {
+        let mut mouse = ProbedDevice {
+            device_index: 2,
+            wpid: Some(0xB034),
+            awake: true,
+            protocol_major: 4,
+            protocol_minor: 5,
+            name: "MX Master 3S".into(),
+            device_type: detent_core::hidpp::DeviceType::Mouse,
+            battery_percent: Some(50),
+            features: detent_core::hidpp::FeatureTable {
+                hires_wheel: Some(15),
+                ..Default::default()
+            },
+        };
+        // Slot 1 (e.g. keyboard on same Logi Bolt receiver) must never match or disturb slot 2
+        assert!(!slot_matches_active_device(Some(&mouse), 1));
+        assert!(slot_matches_active_device(Some(&mouse), 2));
+        assert!(should_ignore_other_slot_connect(
+            Some(&mouse),
+            1,
+            true,
+            true
+        ));
+        // If hi-res isn't armed yet, don't ignore a reconnect so recovery still runs
+        assert!(!should_ignore_other_slot_connect(
+            Some(&mouse),
+            1,
+            true,
+            false
+        ));
+        // Active mouse slot waking up always triggers re-arm
+        assert!(!should_ignore_other_slot_connect(
+            Some(&mouse),
+            2,
+            true,
+            true
+        ));
+        mouse.awake = false;
+        assert!(!should_ignore_other_slot_connect(
+            Some(&mouse),
+            1,
+            true,
+            true
+        ));
     }
 }
