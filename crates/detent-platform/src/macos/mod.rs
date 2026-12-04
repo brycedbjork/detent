@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use detent_core::config::{Config, GestureAction};
+use detent_core::config::{Config, GestureAction, PointerConfig};
 use detent_core::engine::DetentEngine;
 use detent_core::events::{
     AppContext, DockSwipeAxis, InputEvent, Modifiers, OutputAction, WheelSource,
@@ -126,7 +126,7 @@ unsafe extern "C" {
         name_buf: *mut c_char,
         name_cap: usize,
     );
-    fn detent_macos_set_pointer_enabled(enabled: bool);
+    fn detent_macos_apply_pointer(enabled: bool, speed: f64, acceleration: f64) -> i32;
     fn detent_macos_set_gesture_held(held: bool);
     fn detent_macos_request_tick_start();
     fn detent_macos_tray_update(device_line: *const c_char, app_line: *const c_char, paused: bool);
@@ -404,6 +404,40 @@ pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, Platf
     Ok(None)
 }
 
+/// Apply `[pointer]` to every external mouse through the HID event system (the same
+/// per-device properties the macOS tracking slider drives), or restore the originals
+/// when disabled. Re-applied by the shim on wake and when a mouse is plugged in.
+pub fn apply_pointer_config(cfg: &PointerConfig) {
+    let touched = unsafe { detent_macos_apply_pointer(cfg.enabled, cfg.speed, cfg.acceleration) };
+    if touched < 0 {
+        warn!("Could not open the HID event system to apply pointer settings");
+    } else if cfg.enabled {
+        info!(
+            "Pointer shaping: speed {}x, acceleration {} on {touched} mouse service(s)",
+            cfg.speed, cfg.acceleration
+        );
+    } else if touched > 0 {
+        info!("Pointer shaping off: restored native settings on {touched} mouse service(s)");
+    }
+}
+
+/// Set while a non-dry-run daemon owns the event tap, so live reloads in this process
+/// may change system pointer properties (CLI one-shots never do).
+static DAEMON_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// Push settings that live outside the engine (pointer shaping) after a config reload.
+pub fn apply_live_config(cfg: &Config) {
+    if DAEMON_LIVE.load(Ordering::SeqCst) {
+        apply_pointer_config(&cfg.pointer);
+    }
+}
+
+fn restore_pointer_defaults() {
+    unsafe {
+        detent_macos_apply_pointer(false, 1.0, 0.0);
+    }
+}
+
 fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
     if dry_run {
         return;
@@ -462,7 +496,8 @@ fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
                 }
             },
             OutputAction::PointerDelta { .. } => {
-                // Pointer delta shaping hooks into CGEventSetIntegerValueField in a future low-level pass
+                // macOS shapes the pointer in the HID event system (see `apply_pointer_config`);
+                // the cursor has already moved by the time a tap sees the event.
             }
         }
     }
@@ -866,14 +901,11 @@ pub fn run_daemon(
 
     unsafe {
         let dctx = &*ctx_ptr;
-        let ptr_enabled = dctx
-            .engine
-            .lock()
-            .unwrap()
-            .config_snapshot()
-            .pointer
-            .enabled;
-        detent_macos_set_pointer_enabled(ptr_enabled);
+        if !dctx.dry_run {
+            DAEMON_LIVE.store(true, Ordering::SeqCst);
+            let cfg = dctx.engine.lock().unwrap().config_snapshot();
+            apply_pointer_config(&cfg.pointer);
+        }
         if let Some(ref h) = dctx.hid {
             h.set_notify(Some(hid_notify_trampoline), ctx_ptr as *mut c_void);
         }
@@ -902,6 +934,10 @@ pub fn run_daemon(
     };
 
     // Cleanly release diverted hardware modes before exit so native OS scroll always works
+    if !opts.dry_run {
+        DAEMON_LIVE.store(false, Ordering::SeqCst);
+        restore_pointer_defaults();
+    }
     unsafe {
         let owned = Box::from_raw(ctx_ptr);
         if let Some(ref h) = owned.hid {

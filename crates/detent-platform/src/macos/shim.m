@@ -1,6 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hid/IOHIDLib.h>
+#import <IOKit/hid/IOHIDUsageTables.h>
+#import <IOKit/hidsystem/IOHIDEventSystemClient.h>
+#import <IOKit/hidsystem/IOHIDServiceClient.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <pthread.h>
@@ -669,6 +672,154 @@ void detent_macos_emit_dock_swipe(int32_t axis, double delta, double origin_offs
 }
 
 // ============================================================================
+// Pointer speed & acceleration (per-device HID event system properties)
+// ============================================================================
+//
+// macOS moves the cursor inside the HID event system before any CGEventTap
+// sees a mouse-moved event, so rewriting tap deltas cannot change pointer
+// speed. Instead, set the same per-service properties the Mouse tracking
+// slider drives: HIDPointerResolution (16.16 DPI; lower = faster) for
+// `pointer.speed`, and HIDMouseAcceleration (16.16; 0.6875 = macOS default)
+// for `pointer.acceleration`. Originals are cached per service and restored
+// when shaping is disabled or the daemon exits.
+
+#define DETENT_PTR_MAX_SERVICES 32
+#define DETENT_PTR_RES_KEY CFSTR("HIDPointerResolution")
+#define DETENT_PTR_ACCEL_KEY CFSTR("HIDMouseAcceleration")
+
+typedef struct {
+    uint64_t registry_id;
+    bool has_res;
+    int64_t orig_res;
+    bool has_accel;
+    int64_t orig_accel;
+} DetentPointerOriginal;
+
+static pthread_mutex_t g_ptr_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool g_ptr_enabled = false;
+static double g_ptr_speed = 1.0;
+static double g_ptr_accel = 0.6875;
+static DetentPointerOriginal g_ptr_orig[DETENT_PTR_MAX_SERVICES];
+static size_t g_ptr_orig_len = 0;
+
+static bool ptr_copy_i64(IOHIDServiceClientRef svc, CFStringRef key, int64_t *out) {
+    CFTypeRef v = IOHIDServiceClientCopyProperty(svc, key);
+    if (!v) return false;
+    bool ok = CFGetTypeID(v) == CFNumberGetTypeID()
+           && CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out);
+    CFRelease(v);
+    return ok;
+}
+
+static void ptr_set_i64(IOHIDServiceClientRef svc, CFStringRef key, int64_t value) {
+    CFNumberRef n = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value);
+    if (!n) return;
+    IOHIDServiceClientSetProperty(svc, key, n);
+    CFRelease(n);
+}
+
+static uint64_t ptr_registry_id(IOHIDServiceClientRef svc) {
+    uint64_t rid = 0;
+    CFTypeRef v = IOHIDServiceClientGetRegistryID(svc);
+    if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &rid);
+    }
+    return rid;
+}
+
+static bool ptr_is_external_mouse(IOHIDServiceClientRef svc) {
+    if (!IOHIDServiceClientConformsTo(svc, kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse)) {
+        return false;
+    }
+    // Leave built-in trackpads alone: they follow their own Trackpad settings.
+    CFTypeRef builtin = IOHIDServiceClientCopyProperty(svc, CFSTR(kIOHIDBuiltInKey));
+    bool is_builtin = builtin && CFGetTypeID(builtin) == CFBooleanGetTypeID()
+                   && CFBooleanGetValue((CFBooleanRef)builtin);
+    if (builtin) CFRelease(builtin);
+    return !is_builtin;
+}
+
+static DetentPointerOriginal *ptr_find_orig(uint64_t rid) {
+    for (size_t i = 0; i < g_ptr_orig_len; i++) {
+        if (g_ptr_orig[i].registry_id == rid) return &g_ptr_orig[i];
+    }
+    return NULL;
+}
+
+// Caller holds g_ptr_lock. Returns how many pointing services were updated.
+static int32_t ptr_apply_locked(void) {
+    IOHIDEventSystemClientRef client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault);
+    if (!client) return -1;
+    CFArrayRef services = IOHIDEventSystemClientCopyServices(client);
+    int32_t touched = 0;
+    if (services) {
+        CFIndex n = CFArrayGetCount(services);
+        for (CFIndex i = 0; i < n; i++) {
+            IOHIDServiceClientRef svc = (IOHIDServiceClientRef)CFArrayGetValueAtIndex(services, i);
+            if (!svc || !ptr_is_external_mouse(svc)) continue;
+            uint64_t rid = ptr_registry_id(svc);
+            DetentPointerOriginal *orig = ptr_find_orig(rid);
+
+            if (g_ptr_enabled) {
+                if (!orig) {
+                    if (g_ptr_orig_len >= DETENT_PTR_MAX_SERVICES) continue;
+                    orig = &g_ptr_orig[g_ptr_orig_len++];
+                    memset(orig, 0, sizeof(*orig));
+                    orig->registry_id = rid;
+                    orig->has_res = ptr_copy_i64(svc, DETENT_PTR_RES_KEY, &orig->orig_res);
+                    orig->has_accel = ptr_copy_i64(svc, DETENT_PTR_ACCEL_KEY, &orig->orig_accel);
+                }
+                int64_t base_res = (orig->has_res && orig->orig_res > 0) ? orig->orig_res
+                                                                          : ((int64_t)400 << 16);
+                double speed = g_ptr_speed > 0.05 ? g_ptr_speed : 0.05;
+                int64_t res = (int64_t)llround((double)base_res / speed);
+                if (res < ((int64_t)1 << 16)) res = (int64_t)1 << 16;
+                int64_t accel = (int64_t)llround(g_ptr_accel * 65536.0);
+                if (accel < 0) accel = 0;
+                ptr_set_i64(svc, DETENT_PTR_RES_KEY, res);
+                ptr_set_i64(svc, DETENT_PTR_ACCEL_KEY, accel);
+                touched++;
+            } else if (orig) {
+                if (orig->has_res) ptr_set_i64(svc, DETENT_PTR_RES_KEY, orig->orig_res);
+                if (orig->has_accel) ptr_set_i64(svc, DETENT_PTR_ACCEL_KEY, orig->orig_accel);
+                touched++;
+            }
+        }
+        CFRelease(services);
+    }
+    if (!g_ptr_enabled) g_ptr_orig_len = 0;
+    CFRelease(client);
+    return touched;
+}
+
+int32_t detent_macos_apply_pointer(bool enabled, double speed, double acceleration) {
+    pthread_mutex_lock(&g_ptr_lock);
+    bool was_enabled = g_ptr_enabled;
+    g_ptr_enabled = enabled;
+    g_ptr_speed = speed;
+    g_ptr_accel = acceleration;
+    int32_t touched = (enabled || was_enabled) ? ptr_apply_locked() : 0;
+    pthread_mutex_unlock(&g_ptr_lock);
+    return touched;
+}
+
+// Re-apply the last requested pointer settings (new mouse plugged in, wake).
+static void ptr_reapply(void) {
+    pthread_mutex_lock(&g_ptr_lock);
+    if (g_ptr_enabled) ptr_apply_locked();
+    pthread_mutex_unlock(&g_ptr_lock);
+}
+
+static void ptr_mouse_matched_cb(void *context, IOReturn result, void *sender, IOHIDDeviceRef device) {
+    (void)context; (void)result; (void)sender; (void)device;
+    // The event-system service for a new device appears shortly after the IOHIDDevice.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        ptr_reapply();
+    });
+}
+
+// ============================================================================
 // Daemon Controller (CGEventTap + CVDisplayLink + NSWorkspace + Minimal Tray)
 // ============================================================================
 
@@ -680,7 +831,7 @@ void detent_macos_emit_dock_swipe(int32_t axis, double delta, double origin_offs
     CFRunLoopSourceRef _tapSource;
     CVDisplayLinkRef _displayLink;
     uint64_t _lastTickMs;
-    BOOL _pointerEnabled;
+    IOHIDManagerRef _mouseWatcher;
     BOOL _middleDragging;
     BOOL _gestureHeld;
     BOOL _showTray;
@@ -886,7 +1037,7 @@ static CGEventRef detent_tap_cb(CGEventTapProxy proxy, CGEventType type,
         return event;
     }
 
-    if (type == kCGEventMouseMoved && (ctrl->_gestureHeld || ctrl->_pointerEnabled) && ctrl->_cbs.on_pointer_move) {
+    if (type == kCGEventMouseMoved && ctrl->_gestureHeld && ctrl->_cbs.on_pointer_move) {
         double dx = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
         double dy = (double)CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
         if (dx != 0.0 || dy != 0.0) {
@@ -997,6 +1148,10 @@ static NSImage *make_tray_icon(BOOL paused) {
 
 - (void)onSystemWake:(NSNotification *)note {
     (void)note;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        ptr_reapply();
+    });
     if (_cbs.on_wake) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
                        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1062,6 +1217,19 @@ static NSImage *make_tray_icon(BOOL paused) {
     NSNotificationCenter *wnc = [[NSWorkspace sharedWorkspace] notificationCenter];
     [wnc addObserver:self selector:@selector(onSystemWake:) name:NSWorkspaceDidWakeNotification object:nil];
 
+    _mouseWatcher = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    if (_mouseWatcher) {
+        NSDictionary *match = @{
+            @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
+            @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Mouse),
+        };
+        IOHIDManagerSetDeviceMatching(_mouseWatcher, (__bridge CFDictionaryRef)match);
+        IOHIDManagerRegisterDeviceMatchingCallback(_mouseWatcher, ptr_mouse_matched_cb, NULL);
+        IOHIDManagerScheduleWithRunLoop(_mouseWatcher, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+        // Matching only; never seize or open devices for input.
+        IOHIDManagerOpen(_mouseWatcher, kIOHIDOptionsTypeNone);
+    }
+
     if (AXIsProcessTrusted()) {
         [self installEventTap];
     } else {
@@ -1094,6 +1262,12 @@ static NSImage *make_tray_icon(BOOL paused) {
 
 - (void)shutdown {
     [self stopDisplayLink];
+    if (_mouseWatcher) {
+        IOHIDManagerUnscheduleFromRunLoop(_mouseWatcher, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+        IOHIDManagerClose(_mouseWatcher, kIOHIDOptionsTypeNone);
+        CFRelease(_mouseWatcher);
+        _mouseWatcher = NULL;
+    }
     if (_displayLink) {
         CVDisplayLinkRelease(_displayLink);
         _displayLink = NULL;
@@ -1128,11 +1302,6 @@ static NSImage *make_tray_icon(BOOL paused) {
 
 @end
 
-void detent_macos_set_pointer_enabled(bool enabled) {
-    if (g_controller) {
-        g_controller->_pointerEnabled = enabled ? YES : NO;
-    }
-}
 
 void detent_macos_set_gesture_held(bool held) {
     if (g_controller) {

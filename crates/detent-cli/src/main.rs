@@ -190,6 +190,7 @@ impl RuntimeControl {
     fn reload_inner(&self) -> Result<(), String> {
         match self.store.load() {
             Ok(cfg) => {
+                detent_platform::apply_live_config(&cfg);
                 self.engine.lock().unwrap().swap_config(cfg);
                 *self.last_config_error.lock().unwrap() = None;
                 info!("Hot-reloaded config from {}", self.store.path().display());
