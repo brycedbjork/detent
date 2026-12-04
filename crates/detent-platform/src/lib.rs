@@ -156,6 +156,19 @@ pub fn run_doctor(config_path: &std::path::Path, config_ok: bool) -> DoctorRepor
     }
 }
 
+/// Apply settings the platform layer owns outside the engine after a live config reload
+/// (macOS pointer speed/acceleration). A no-op where the engine already reads them per event.
+pub fn apply_live_config(cfg: &Config) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::apply_live_config(cfg)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cfg;
+    }
+}
+
 /// Apply device HID++ clutch/hi-res/divert configuration immediately (e.g. from `detent clutch`).
 pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, PlatformError> {
     #[cfg(target_os = "macos")]
