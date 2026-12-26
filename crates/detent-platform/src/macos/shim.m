@@ -1,4 +1,5 @@
 #import <Cocoa/Cocoa.h>
+#import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <IOKit/hid/IOHIDUsageTables.h>
@@ -26,6 +27,7 @@ static const uint32_t MOD_SHIFT = 1u << 2;
 static const uint32_t MOD_ALT   = 1u << 3;
 
 typedef struct {
+    uint64_t registry_id;
     uint16_t vendor_id;
     uint16_t product_id;
     uint16_t usage_page;
@@ -112,20 +114,22 @@ static void hid_prop_str(IOHIDDeviceRef dev, CFStringRef key, char *dst, size_t 
     }
 }
 
-size_t detent_macos_list_logitech_receivers(DetentHidReceiverInfo *out, size_t max_count) {
+static size_t list_logitech_interfaces(DetentHidReceiverInfo *out, size_t max_count) {
     IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!mgr) return 0;
 
-    NSDictionary *match = @{
-        @kIOHIDVendorIDKey: @(LOGITECH_VID),
-        @kIOHIDPrimaryUsagePageKey: @(LOGITECH_HIDPP_PAGE),
-    };
-    IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
-    if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
-        CFRelease(mgr);
-        return 0;
-    }
-
+    // BLE combines ordinary mouse reports and HID++ long reports in one
+    // interface. DeviceUsage matches secondary collections, unlike PrimaryUsage.
+    NSArray *matches = @[
+        @{@kIOHIDVendorIDKey: @(LOGITECH_VID),
+          @kIOHIDPrimaryUsagePageKey: @(LOGITECH_HIDPP_PAGE)},
+        @{@kIOHIDVendorIDKey: @(LOGITECH_VID),
+          @kIOHIDPrimaryUsagePageKey: @(kHIDPage_GenericDesktop),
+          @kIOHIDPrimaryUsageKey: @(kHIDUsage_GD_Mouse),
+          @kIOHIDDeviceUsagePageKey: @0xFF43, @kIOHIDDeviceUsageKey: @0x0202},
+    ];
+    IOHIDManagerSetDeviceMatchingMultiple(mgr, (__bridge CFArrayRef)matches);
+    // Enumerate without opening every device. Only open the selected registry ID.
     CFSetRef devices = IOHIDManagerCopyDevices(mgr);
     size_t count = 0;
     if (devices) {
@@ -136,9 +140,12 @@ size_t detent_macos_list_logitech_receivers(DetentHidReceiverInfo *out, size_t m
             for (CFIndex i = 0; i < n && count < max_count; i++) {
                 IOHIDDeviceRef d = arr[i];
                 int32_t max_out = hid_prop_int(d, CFSTR(kIOHIDMaxOutputReportSizeKey));
-                if (max_out < 7) continue;
+                if (max_out < 20 || hid_prop_int(d, CFSTR(kIOHIDMaxInputReportSizeKey)) < 20) continue;
+                uint64_t rid;
+                if (IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(d), &rid) != KERN_SUCCESS) continue;
                 DetentHidReceiverInfo *info = &out[count++];
                 memset(info, 0, sizeof(*info));
+                info->registry_id = rid;
                 info->vendor_id = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDVendorIDKey));
                 info->product_id = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDProductIDKey));
                 info->usage_page = (uint16_t)hid_prop_int(d, CFSTR(kIOHIDPrimaryUsagePageKey));
@@ -151,13 +158,18 @@ size_t detent_macos_list_logitech_receivers(DetentHidReceiverInfo *out, size_t m
         CFRelease(devices);
     }
 
-    IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
     CFRelease(mgr);
     return count;
 }
 
+size_t detent_macos_list_logitech_receivers(DetentHidReceiverInfo *out, size_t max_count) {
+    @autoreleasepool {
+        return list_logitech_interfaces(out, max_count);
+    }
+}
+
 typedef struct {
-    IOHIDManagerRef mgr;
+    bool direct;
     IOHIDDeviceRef device;
     uint8_t input_buf[64];
 
@@ -172,7 +184,7 @@ typedef struct {
     bool waiting_reply;
     uint8_t expect_dev_idx;
     uint8_t expect_feat_idx;
-    uint8_t expect_sw_id;
+    uint8_t expect_function;
     bool got_reply;
     uint8_t reply_buf[64];
     size_t reply_len;
@@ -184,9 +196,12 @@ typedef struct {
 static void hid_input_report_cb(void *context, IOReturn result, void *sender,
                                 IOHIDReportType type, uint32_t reportID,
                                 uint8_t *report, CFIndex reportLength) {
-    (void)result; (void)sender; (void)type; (void)reportID;
+    (void)sender; (void)type; (void)reportID;
     DetentHidHandle *h = (DetentHidHandle *)context;
-    if (!h || !report || reportLength < 7) return;
+    if (!h || result != kIOReturnSuccess || !report || reportLength < 7) return;
+    if (report[0] != 0x10 && report[0] != 0x11) return;
+    // Direct devices may respond as 0x00 to a request addressed to 0xff.
+    if (h->direct && report[1] == 0) report[1] = 0xff;
     size_t len = (size_t)reportLength;
     if (len > 64) len = 64;
 
@@ -197,10 +212,12 @@ static void hid_input_report_cb(void *context, IOReturn result, void *sender,
     pthread_mutex_lock(&h->lock);
     if (h->waiting_reply && (report[0] == 0x10 || report[0] == 0x11)) {
         bool same_dev = (report[1] == h->expect_dev_idx);
-        bool is_err = (report[2] == 0xFF || report[2] == 0x8F);
-        bool is_hidpp1_reg = (h->expect_dev_idx == 0xFF) && (report[2] == h->expect_feat_idx);
-        bool same_feat_sw = (report[2] == h->expect_feat_idx) && ((report[3] & 0x0F) == h->expect_sw_id);
-        if (same_dev && (same_feat_sw || is_hidpp1_reg || is_err)) {
+        // Match the entire command (including software ID). A thumb event
+        // on the same feature must never consume the configuration reply.
+        bool same_command = report[2] == h->expect_feat_idx && report[3] == h->expect_function;
+        bool is_err = (report[2] == 0xFF || report[2] == 0x8F)
+                   && report[3] == h->expect_feat_idx && report[4] == h->expect_function;
+        if (same_dev && (same_command || is_err)) {
             memcpy(h->reply_buf, report, len);
             h->reply_len = len;
             h->got_reply = true;
@@ -220,14 +237,32 @@ static void hid_input_report_cb(void *context, IOReturn result, void *sender,
     }
 }
 
+static void hid_removed_cb(void *context, IOReturn result, void *sender) {
+    (void)result; (void)sender;
+    DetentHidHandle *h = context;
+    pthread_mutex_lock(&h->lock);
+    h->closing = true;
+    pthread_cond_broadcast(&h->cond);
+    pthread_mutex_unlock(&h->lock);
+}
+
+bool detent_macos_hid_removed(void *handle) {
+    DetentHidHandle *h = handle;
+    pthread_mutex_lock(&h->lock);
+    bool removed = h->closing;
+    pthread_mutex_unlock(&h->lock);
+    return removed;
+}
+
 static void *hid_thread_main(void *arg) {
     DetentHidHandle *h = (DetentHidHandle *)arg;
     @autoreleasepool {
         CFRunLoopRef rl = CFRunLoopGetCurrent();
 
         pthread_mutex_lock(&h->lock);
-        h->runloop = rl;
+        h->runloop = (CFRunLoopRef)CFRetain(rl);
         if (h->device) {
+            IOHIDDeviceRegisterRemovalCallback(h->device, hid_removed_cb, h);
             IOHIDDeviceScheduleWithRunLoop(h->device, rl, kCFRunLoopDefaultMode);
             IOHIDDeviceRegisterInputReportCallback(
                 h->device, h->input_buf, sizeof(h->input_buf), hid_input_report_cb, h);
@@ -245,55 +280,22 @@ static void *hid_thread_main(void *arg) {
     return NULL;
 }
 
-void *detent_macos_hid_open(void) {
-    IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    if (!mgr) return NULL;
-
-    NSDictionary *match = @{
-        @kIOHIDVendorIDKey: @(LOGITECH_VID),
-        @kIOHIDPrimaryUsagePageKey: @(LOGITECH_HIDPP_PAGE),
-    };
-    IOHIDManagerSetDeviceMatching(mgr, (__bridge CFDictionaryRef)match);
-    if (IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone) != kIOReturnSuccess) {
-        CFRelease(mgr);
-        return NULL;
-    }
-
-    IOHIDDeviceRef chosen = NULL;
-    CFSetRef devices = IOHIDManagerCopyDevices(mgr);
-    if (devices) {
-        CFIndex n = CFSetGetCount(devices);
-        if (n > 0) {
-            IOHIDDeviceRef *arr = calloc((size_t)n, sizeof(IOHIDDeviceRef));
-            CFSetGetValues(devices, (const void **)arr);
-            for (CFIndex i = 0; i < n; i++) {
-                IOHIDDeviceRef d = arr[i];
-                int32_t max_out = hid_prop_int(d, CFSTR(kIOHIDMaxOutputReportSizeKey));
-                int32_t max_in = hid_prop_int(d, CFSTR(kIOHIDMaxInputReportSizeKey));
-                if (max_out >= 20 && max_in >= 20) {
-                    IOReturn open_kr = IOHIDDeviceOpen(d, kIOHIDOptionsTypeNone);
-                    if (open_kr == kIOReturnSuccess) {
-                        chosen = d;
-                        CFRetain(chosen);
-                        break;
-                    } else {
-                        fprintf(stderr, "[detent-hid] IOHIDDeviceOpen failed: 0x%x\n", open_kr);
-                    }
-                }
-            }
-            free(arr);
-        }
-        CFRelease(devices);
-    }
-
-    if (!chosen) {
-        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-        CFRelease(mgr);
+void *detent_macos_hid_open(uint64_t registry_id, bool direct) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault,
+                                                       IORegistryEntryIDMatching(registry_id));
+    if (!service) return NULL;
+    IOHIDDeviceRef chosen = IOHIDDeviceCreate(kCFAllocatorDefault, service);
+    IOObjectRelease(service);
+    if (!chosen) return NULL;
+    IOReturn kr = IOHIDDeviceOpen(chosen, kIOHIDOptionsTypeNone);
+    if (kr != kIOReturnSuccess) {
+        fprintf(stderr, "[detent-hid] IOHIDDeviceOpen failed: 0x%x (check Input Monitoring)\n", kr);
+        CFRelease(chosen);
         return NULL;
     }
 
     DetentHidHandle *h = calloc(1, sizeof(DetentHidHandle));
-    h->mgr = mgr;
+    h->direct = direct;
     h->device = chosen;
     pthread_mutex_init(&h->lock, NULL);
     pthread_cond_init(&h->cond, NULL);
@@ -301,8 +303,6 @@ void *detent_macos_hid_open(void) {
     if (pthread_create(&h->thread, NULL, hid_thread_main, h) != 0) {
         IOHIDDeviceClose(chosen, kIOHIDOptionsTypeNone);
         CFRelease(chosen);
-        IOHIDManagerClose(mgr, kIOHIDOptionsTypeNone);
-        CFRelease(mgr);
         pthread_mutex_destroy(&h->lock);
         pthread_cond_destroy(&h->cond);
         free(h);
@@ -340,11 +340,12 @@ int32_t detent_macos_hid_transact(void *handle, const uint8_t *tx, size_t tx_len
     if (!h || !h->device || !tx || tx_len < 7 || !rx_out || rx_cap < 7) return -1;
 
     pthread_mutex_lock(&h->lock);
+    if (h->closing) { pthread_mutex_unlock(&h->lock); return -2; }
     h->waiting_reply = true;
     h->got_reply = false;
     h->expect_dev_idx = tx[1];
     h->expect_feat_idx = tx[2];
-    h->expect_sw_id = tx[3] & 0x0F;
+    h->expect_function = tx[3];
     pthread_mutex_unlock(&h->lock);
 
     IOReturn kr = IOHIDDeviceSetReport(h->device, kIOHIDReportTypeOutput,
@@ -393,16 +394,13 @@ void detent_macos_hid_close(void *handle) {
 
     if (rl) {
         CFRunLoopStop(rl);
+        CFRelease(rl);
     }
     pthread_join(h->thread, NULL);
 
     if (h->device) {
         IOHIDDeviceClose(h->device, kIOHIDOptionsTypeNone);
         CFRelease(h->device);
-    }
-    if (h->mgr) {
-        IOHIDManagerClose(h->mgr, kIOHIDOptionsTypeNone);
-        CFRelease(h->mgr);
     }
     pthread_mutex_destroy(&h->lock);
     pthread_cond_destroy(&h->cond);
@@ -1153,10 +1151,7 @@ static NSImage *make_tray_icon(BOOL paused) {
         ptr_reapply();
     });
     if (_cbs.on_wake) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            self->_cbs.on_wake(self->_ctx);
-        });
+        if (_tap) _cbs.on_wake(_ctx);
     }
 }
 
@@ -1183,9 +1178,7 @@ static NSImage *make_tray_icon(BOOL paused) {
     CGEventTapEnable(tap, true);
 
     if (_cbs.on_tap_ready) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            self->_cbs.on_tap_ready(self->_ctx);
-        });
+        _cbs.on_tap_ready(_ctx);
     }
 }
 
@@ -1233,6 +1226,7 @@ static NSImage *make_tray_icon(BOOL paused) {
     if (AXIsProcessTrusted()) {
         [self installEventTap];
     } else {
+        fprintf(stderr, "[detent] Waiting for Accessibility permission for Detent.app\n");
         if (prompt) {
             detent_macos_ax_trusted(true);
         }

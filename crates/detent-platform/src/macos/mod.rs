@@ -4,8 +4,8 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use detent_core::config::{Config, GestureAction, PointerConfig};
 use detent_core::engine::DetentEngine;
@@ -24,6 +24,7 @@ use crate::{
 
 #[repr(C)]
 struct DetentHidReceiverInfo {
+    registry_id: u64,
     vendor_id: u16,
     product_id: u16,
     usage_page: u16,
@@ -89,7 +90,8 @@ unsafe extern "C" {
         out: *mut DetentHidReceiverInfo,
         max_count: usize,
     ) -> usize;
-    fn detent_macos_hid_open() -> *mut c_void;
+    fn detent_macos_hid_open(registry_id: u64, direct: bool) -> *mut c_void;
+    fn detent_macos_hid_removed(handle: *mut c_void) -> bool;
     fn detent_macos_hid_close(handle: *mut c_void);
     fn detent_macos_hid_set_notify(
         handle: *mut c_void,
@@ -148,13 +150,17 @@ unsafe impl Send for MacHidTransport {}
 unsafe impl Sync for MacHidTransport {}
 
 impl MacHidTransport {
-    pub fn open() -> Option<Self> {
-        let handle = unsafe { detent_macos_hid_open() };
+    fn open(endpoint: &Endpoint) -> Option<Self> {
+        let handle = unsafe { detent_macos_hid_open(endpoint.registry_id, endpoint.direct()) };
         if handle.is_null() {
             None
         } else {
             Some(Self { handle })
         }
+    }
+
+    fn removed(&self) -> bool {
+        unsafe { detent_macos_hid_removed(self.handle) }
     }
 
     fn set_notify(&self, cb: Option<DetentHidNotifyFn>, ctx: *mut c_void) {
@@ -218,29 +224,56 @@ fn cstr_to_opt(ptr: *const c_char) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-fn list_receivers() -> Vec<RawReceiverInfo> {
+struct Endpoint {
+    registry_id: u64,
+    info: RawReceiverInfo,
+}
+
+impl Endpoint {
+    fn direct(&self) -> bool {
+        self.info.usage_page == 1 && self.info.usage == 2
+    }
+
+    fn slots(&self) -> &'static [u8] {
+        if self.direct() {
+            &[0xff]
+        } else {
+            &[1, 2, 3, 4, 5, 6, 0xff]
+        }
+    }
+}
+
+fn endpoints() -> Vec<Endpoint> {
     let mut raw: [DetentHidReceiverInfo; 16] = unsafe { std::mem::zeroed() };
     let count = unsafe { detent_macos_list_logitech_receivers(raw.as_mut_ptr(), raw.len()) };
-    raw.iter()
+    let mut endpoints: Vec<_> = raw
+        .iter()
         .take(count)
-        .map(|r| RawReceiverInfo {
-            vendor_id: r.vendor_id,
-            product_id: r.product_id,
-            product_name: cstr_to_string(r.product_name.as_ptr()),
-            transport: cstr_to_string(r.transport.as_ptr()),
-            usage_page: r.usage_page,
-            usage: r.usage,
+        .map(|r| Endpoint {
+            registry_id: r.registry_id,
+            info: RawReceiverInfo {
+                vendor_id: r.vendor_id,
+                product_id: r.product_id,
+                product_name: cstr_to_string(r.product_name.as_ptr()),
+                transport: cstr_to_string(r.transport.as_ptr()),
+                usage_page: r.usage_page,
+                usage: r.usage,
+            },
         })
-        .collect()
+        .collect();
+    endpoints.sort_by_key(|e| (!e.direct(), e.registry_id));
+    endpoints
 }
 
 pub fn probe_devices() -> Result<DiscoveredDevices, PlatformError> {
-    let raw_hid_receivers = list_receivers();
+    let endpoints = endpoints();
     let mut hidpp_devices = Vec::new();
 
-    if let Some(transport) = MacHidTransport::open() {
-        // Probe Bolt / Unifying slots 1..=6 plus direct Bluetooth/USB slot 0xFF
-        for slot in [1u8, 2, 3, 4, 5, 6, 0xFF] {
+    for endpoint in &endpoints {
+        let Some(transport) = MacHidTransport::open(endpoint) else {
+            continue;
+        };
+        for &slot in endpoint.slots() {
             if let Ok(Some(dev)) = HidppClient::probe_slot(&transport, slot) {
                 hidpp_devices.push(dev);
             }
@@ -250,7 +283,7 @@ pub fn probe_devices() -> Result<DiscoveredDevices, PlatformError> {
     Ok(DiscoveredDevices {
         os: "macos".to_string(),
         hidpp_devices,
-        raw_hid_receivers,
+        raw_hid_receivers: endpoints.into_iter().map(|e| e.info).collect(),
     })
 }
 
@@ -293,7 +326,7 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
             "Accessibility permission not yet granted for this binary".into()
         },
         hint: (!ax).then(|| {
-            "Enable detent in System Settings → Privacy & Security → Accessibility (bundle via ./scripts/bundle-macos.sh to keep permission across rebuilds).".into()
+            "Check Detent in Privacy & Security → System & App Protection Override (macOS 27.3), Device Control and Data Access, or Accessibility. Review the scope of system-wide control before approving.".into()
         }),
     });
 
@@ -308,7 +341,7 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
         summary: match hid_access {
             0 => "Input Monitoring permission granted".into(),
             1 => "Input Monitoring permission denied".into(),
-            _ => "Input Monitoring not yet requested (granted automatically on first HID++ read if needed)".into(),
+            _ => "Input Monitoring unavailable to this process".into(),
         },
         hint: (hid_access != 0).then(|| {
             "Enable detent in System Settings → Privacy & Security → Input Monitoring if HID++ probing returns empty.".into()
@@ -372,9 +405,9 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
                     .join(", ")
             )
         } else if receivers > 0 {
-            format!("Found {receivers} Logitech HID++ receiver interface(s), but no paired mouse responded (mouse may be asleep or Input Monitoring needed)")
+            format!("Found {receivers} Logitech HID++ interface(s), but no mouse responded (mouse may be asleep or Input Monitoring needed)")
         } else {
-            "No Logitech HID++ receiver found (detent still works in universal smooth-scroll mode on any mouse)".into()
+            "No Logitech HID++ interface found (detent still works in universal smooth-scroll mode on any mouse)".into()
         },
         hint: None,
     });
@@ -388,20 +421,30 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
     }
 }
 
-pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, PlatformError> {
-    let Some(transport) = MacHidTransport::open() else {
-        return Ok(None);
-    };
-    for slot in [1u8, 2, 3, 4, 5, 6, 0xFF] {
-        if let Ok(Some(dev)) = HidppClient::probe_slot(&transport, slot)
-            && dev.matches_target(&cfg.device)
-        {
-            HidppClient::apply_config(&transport, &dev, &cfg.device)
-                .map_err(|e| PlatformError::Runtime(e.to_string()))?;
-            return Ok(Some(dev));
+fn find_target(cfg: &Config) -> Option<(MacHidTransport, ProbedDevice)> {
+    for endpoint in endpoints() {
+        let Some(transport) = MacHidTransport::open(&endpoint) else {
+            continue;
+        };
+        for &slot in endpoint.slots() {
+            if let Ok(Some(dev)) = HidppClient::probe_slot(&transport, slot)
+                && dev.awake
+                && dev.matches_target(&cfg.device)
+            {
+                return Some((transport, dev));
+            }
         }
     }
-    Ok(None)
+    None
+}
+
+pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, PlatformError> {
+    let Some((transport, dev)) = find_target(cfg) else {
+        return Ok(None);
+    };
+    HidppClient::apply_config(&transport, &dev, &cfg.device)
+        .map_err(|e| PlatformError::Runtime(e.to_string()))?;
+    Ok(Some(dev))
 }
 
 /// Apply `[pointer]` to every external mouse through the HID event system (the same
@@ -506,43 +549,104 @@ fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
 struct MacDaemonContext {
     engine: Arc<Mutex<DetentEngine>>,
     control: Arc<dyn DaemonControl>,
-    hid: Option<Arc<MacHidTransport>>,
+    hid_events: mpsc::Sender<HidSignal>,
     active_device: Arc<Mutex<Option<ProbedDevice>>>,
     gesture_held: AtomicBool,
     dry_run: bool,
 }
 
+enum HidSignal {
+    Probe,
+    Stop,
+}
+
 impl MacDaemonContext {
-    fn init_or_rearm_hid(&self) {
-        let Some(hid) = self.hid.as_ref() else {
+    fn schedule_probe(&self) {
+        if !self.dry_run {
+            let _ = self.hid_events.send(HidSignal::Probe);
+        }
+    }
+
+    fn detach(&self, transport: MacHidTransport) {
+        transport.set_notify(None, std::ptr::null_mut());
+        let device = self.active_device.lock().unwrap().take();
+        if let Some(dev) = device
+            && !transport.removed()
+        {
+            HidppClient::release_device(&transport, &dev);
+        }
+        // Join the report thread before resetting its input state.
+        drop(transport);
+        self.gesture_held.store(false, Ordering::SeqCst);
+        unsafe { detent_macos_set_gesture_held(false) };
+        self.engine.lock().unwrap().cancel_gesture_button();
+    }
+
+    // A Bluetooth reconnect creates a new IORegistry service. Keep all probing
+    // and synchronous requests off both the event tap and the HID reply thread.
+    fn hid_worker(&self, events: mpsc::Receiver<HidSignal>) {
+        // Do not divert input until the event tap has permission and is running.
+        if !matches!(events.recv(), Ok(HidSignal::Probe)) {
             return;
-        };
-        let cfg = {
-            let eng = self.engine.lock().unwrap();
-            eng.config_snapshot()
-        };
-        for slot in [1u8, 2, 3, 4, 5, 6, 0xFF] {
-            if let Ok(Some(dev)) = HidppClient::probe_slot(hid.as_ref(), slot)
-                && dev.matches_target(&cfg.device)
-            {
-                if let Err(e) = HidppClient::apply_config(hid.as_ref(), &dev, &cfg.device) {
-                    warn!("HID++ apply failed on {}: {e}", dev.name);
-                } else {
-                    info!(
-                        "Configured HID++ device {} (slot {}, battery {:?}%)",
-                        dev.name, dev.device_index, dev.battery_percent
-                    );
+        }
+        let mut transport: Option<MacHidTransport> = None;
+        let mut applied = None;
+        let mut force = true;
+        loop {
+            let cfg = self.engine.lock().unwrap().config_snapshot();
+            let connected = transport.as_ref().is_some_and(|h| !h.removed());
+            if force || !connected || applied.as_ref() != Some(&cfg.device) {
+                if let Some(old) = transport.take() {
+                    self.detach(old);
+                    unsafe {
+                        detent_macos_tray_update(
+                            c"Universal scrolling".as_ptr(),
+                            std::ptr::null(),
+                            false,
+                        )
+                    };
                 }
-                let tray_line = match dev.battery_percent {
-                    Some(pct) => format!("{} · {:?} · {pct}%", dev.name, cfg.device.wheel_mode),
-                    None => format!("{} · {:?}", dev.name, cfg.device.wheel_mode),
-                };
-                if let Ok(c) = CString::new(tray_line) {
-                    unsafe { detent_macos_tray_update(c.as_ptr(), std::ptr::null(), false) };
+                if let Some((hid, dev)) = find_target(&cfg) {
+                    match HidppClient::apply_config(&hid, &dev, &cfg.device) {
+                        Ok(()) => {
+                            info!(
+                                "Configured HID++ device {} (slot {}, battery {:?}%)",
+                                dev.name, dev.device_index, dev.battery_percent
+                            );
+                            let mut line = format!("{} · {:?}", dev.name, cfg.device.wheel_mode);
+                            if let Some(pct) = dev.battery_percent {
+                                line.push_str(&format!(" · {pct}%"));
+                            }
+                            if let Ok(c) = CString::new(line) {
+                                unsafe {
+                                    detent_macos_tray_update(c.as_ptr(), std::ptr::null(), false)
+                                };
+                            }
+                            *self.active_device.lock().unwrap() = Some(dev);
+                            hid.set_notify(
+                                Some(hid_notify_trampoline),
+                                std::ptr::from_ref(self).cast_mut().cast(),
+                            );
+                            transport = Some(hid);
+                            applied = Some(cfg.device.clone());
+                        }
+                        Err(e) => {
+                            warn!("HID++ apply failed on {}: {e}", dev.name);
+                            HidppClient::release_device(&hid, &dev);
+                        }
+                    }
                 }
-                *self.active_device.lock().unwrap() = Some(dev);
-                return;
             }
+            // Slow retry also covers a mouse absent or asleep at startup.
+            let wait = if transport.is_some() { 1 } else { 5 };
+            force = match events.recv_timeout(Duration::from_secs(wait)) {
+                Ok(HidSignal::Probe) => true,
+                Err(mpsc::RecvTimeoutError::Timeout) => false,
+                _ => break,
+            };
+        }
+        if let Some(hid) = transport {
+            self.detach(hid);
         }
     }
 }
@@ -556,6 +660,12 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
 
     let (thumb_idx, reprog_idx) = {
         let guard = dctx.active_device.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_none_or(|dev| dev.device_index != slice[1])
+        {
+            return;
+        }
         (
             guard.as_ref().and_then(|d| d.features.thumb_wheel),
             guard.as_ref().and_then(|d| d.features.reprog_controls),
@@ -569,10 +679,11 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
     match ev {
         HidppEvent::DeviceConnected { device_index } => {
             info!("HID++ device slot {device_index} reconnected — re-arming volatile settings");
-            dctx.init_or_rearm_hid();
+            dctx.schedule_probe();
         }
         HidppEvent::DeviceDisconnected { device_index } => {
             info!("HID++ device slot {device_index} went to sleep");
+            dctx.schedule_probe();
             if dctx.gesture_held.swap(false, Ordering::SeqCst) {
                 unsafe { detent_macos_set_gesture_held(false) };
             }
@@ -842,15 +953,22 @@ extern "C" fn on_tick_cb(ctx: *mut c_void, dt_ms: f64, ts_ms: u64) -> bool {
 extern "C" fn on_tap_ready_cb(ctx: *mut c_void) {
     let dctx = unsafe { &*(ctx as *const MacDaemonContext) };
     info!("CGEventTap active — configuring Logitech HID++ hardware");
-    if !dctx.dry_run {
-        dctx.init_or_rearm_hid();
-    }
+    dctx.schedule_probe();
 }
 
 extern "C" fn on_wake_cb(ctx: *mut c_void) {
     let dctx = unsafe { &*(ctx as *const MacDaemonContext) };
-    info!("macOS wake detected — re-applying volatile HID++ settings");
-    dctx.init_or_rearm_hid();
+    if dctx
+        .engine
+        .lock()
+        .unwrap()
+        .config_snapshot()
+        .device
+        .rearm_on_wake
+    {
+        info!("macOS wake detected — re-applying volatile HID++ settings");
+        dctx.schedule_probe();
+    }
 }
 
 extern "C" fn on_tray_toggle_pause_cb(ctx: *mut c_void) -> bool {
@@ -863,7 +981,7 @@ extern "C" fn on_tray_reload_cb(ctx: *mut c_void) {
     if let Err(e) = dctx.control.reload_config() {
         warn!("Config reload from tray failed: {e}");
     } else {
-        dctx.init_or_rearm_hid();
+        dctx.schedule_probe();
     }
 }
 
@@ -888,28 +1006,23 @@ pub fn run_daemon(
     active_device_out: Arc<Mutex<Option<ProbedDevice>>>,
     opts: RunOptions,
 ) -> Result<(), PlatformError> {
-    let hid = MacHidTransport::open().map(Arc::new);
-    let ctx = Box::new(MacDaemonContext {
+    let (hid_events, events) = mpsc::channel();
+    let ctx = Arc::new(MacDaemonContext {
         engine: Arc::clone(&engine),
         control,
-        hid: hid.clone(),
+        hid_events,
         active_device: Arc::clone(&active_device_out),
         gesture_held: AtomicBool::new(false),
         dry_run: opts.dry_run,
     });
-    let ctx_ptr = Box::into_raw(ctx);
-
-    unsafe {
-        let dctx = &*ctx_ptr;
-        if !dctx.dry_run {
-            DAEMON_LIVE.store(true, Ordering::SeqCst);
-            let cfg = dctx.engine.lock().unwrap().config_snapshot();
-            apply_pointer_config(&cfg.pointer);
-        }
-        if let Some(ref h) = dctx.hid {
-            h.set_notify(Some(hid_notify_trampoline), ctx_ptr as *mut c_void);
-        }
+    let ctx_ptr = Arc::as_ptr(&ctx).cast_mut();
+    if !opts.dry_run {
+        DAEMON_LIVE.store(true, Ordering::SeqCst);
+        let cfg = ctx.engine.lock().unwrap().config_snapshot();
+        apply_pointer_config(&cfg.pointer);
     }
+    let worker_ctx = Arc::clone(&ctx);
+    let worker = std::thread::spawn(move || worker_ctx.hid_worker(events));
 
     let cbs = DetentCallbacks {
         on_wheel: on_wheel_cb,
@@ -938,17 +1051,8 @@ pub fn run_daemon(
         DAEMON_LIVE.store(false, Ordering::SeqCst);
         restore_pointer_defaults();
     }
-    unsafe {
-        let owned = Box::from_raw(ctx_ptr);
-        if let Some(ref h) = owned.hid {
-            h.set_notify(None, std::ptr::null_mut());
-            if !opts.dry_run
-                && let Some(dev) = owned.active_device.lock().unwrap().as_ref()
-            {
-                HidppClient::release_device(h.as_ref(), dev);
-            }
-        }
-    }
+    let _ = ctx.hid_events.send(HidSignal::Stop);
+    let _ = worker.join();
 
     if rc == 0 {
         Ok(())
@@ -956,5 +1060,28 @@ pub fn run_daemon(
         Err(PlatformError::Runtime(format!(
             "macOS run loop exited with code {rc}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bluetooth_mouse_never_gets_bolt_slot_queries() {
+        let mut endpoint = Endpoint {
+            registry_id: 1,
+            info: RawReceiverInfo {
+                vendor_id: 0x046d,
+                product_id: 0xb042,
+                product_name: "MX Master 4".into(),
+                transport: "Bluetooth Low Energy".into(),
+                usage_page: 1,
+                usage: 2,
+            },
+        };
+        assert_eq!(endpoint.slots(), &[0xff]);
+        endpoint.info.usage_page = 0xff00;
+        assert_eq!(endpoint.slots(), &[1, 2, 3, 4, 5, 6, 0xff]);
     }
 }

@@ -74,12 +74,12 @@ enum Commands {
         #[arg(long)]
         prompt_permissions: bool,
     },
-    /// Check OS permissions, HID++ receivers, config validity, and conflicting mouse utilities
+    /// Check OS permissions, HID++ interfaces, config validity, and conflicting mouse utilities
     Doctor {
         #[arg(long)]
         json: bool,
     },
-    /// Probe connected Logitech HID++ 2.0 receivers and wireless slots (skips keyboards automatically)
+    /// Probe direct Logitech HID++ devices and receiver slots
     Devices {
         #[arg(long)]
         json: bool,
@@ -404,7 +404,7 @@ fn main() -> Result<()> {
             } else {
                 println!("OS: {}", discovered.os);
                 println!(
-                    "Logitech HID++ receivers ({}):",
+                    "Logitech HID++ interfaces ({}):",
                     discovered.raw_hid_receivers.len()
                 );
                 for r in &discovered.raw_hid_receivers {
