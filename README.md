@@ -38,7 +38,7 @@ detent run
 
 ### macOS App Bundle & Auto-Start (Recommended)
 
-macOS ties Accessibility (renamed **Device Control and Data Access** in macOS 27) and Input Monitoring trust to a signed bundle identity. To keep permissions stable across rebuilds:
+macOS tracks input permissions using the app’s signing identity. For stable permissions across rebuilds, set `DETENT_SIGN_IDENTITY` to your existing signing identity before running these scripts. The default ad-hoc build can require fresh approval.
 
 ```bash
 ./scripts/bundle-macos.sh
@@ -54,7 +54,12 @@ detent config set device.match_product "MX Master 4"
 detent status --json
 ```
 
-Allow Detent in **Privacy & Security → Accessibility** and **Input Monitoring**. After a few seconds, look for an awake `active_device` named `MX Master 4` with `device_index` 255 (direct HID++). A terminal running `detent devices` may have different permissions from the launch agent. Check the daemon with `status` before troubleshooting its permissions.
+In **System Settings → Privacy & Security**, check both permissions for the installed `~/Applications/Detent.app`:
+
+- On macOS 27.3, open **System & App Protection Override**. Select Detent under **Recently Requested** or use **Choose App…**. The global event tap requires **Control Your Entire Mac and All Apps**. Review the warning carefully. This permission gives the app broad control of your Mac and access to your data. Earlier systems may label this **Device Control and Data Access** or **Accessibility**.
+- Open **Input Monitoring** for the mouse’s HID++ reports. Restart Detent if prompted.
+
+After a few seconds, look for an awake `active_device` named `MX Master 4` with `device_index` 255 (direct HID++). A terminal running `detent devices` may have different permissions from the launch agent. Check the daemon with `status` before troubleshooting its permissions.
 
 The mouse shares one Bluetooth interface between normal mouse input and HID++ long reports. Detent uses that interface for wheel mode, high-resolution scrolling, thumb wheel, the dedicated gesture button and battery discovery. It reopens the device after a Bluetooth reconnect. The separate Haptic Sense Panel retains its native behavior.
 

@@ -326,7 +326,7 @@ pub fn run_doctor(config_path: &Path, config_ok: bool) -> DoctorReport {
             "Accessibility permission not yet granted for this binary".into()
         },
         hint: (!ax).then(|| {
-            "Enable detent in System Settings → Privacy & Security → Accessibility (bundle via ./scripts/bundle-macos.sh to keep permission across rebuilds).".into()
+            "Check Detent in Privacy & Security → System & App Protection Override (macOS 27.3), Device Control and Data Access, or Accessibility. Review the scope of system-wide control before approving.".into()
         }),
     });
 
