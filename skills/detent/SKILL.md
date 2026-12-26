@@ -17,6 +17,7 @@ description: Configure, tune, diagnose, and operate the detent cross-platform mo
    Check for:
    - Missing OS permissions (macOS Accessibility — renamed **Device Control and Data Access** in macOS 27 — & Input Monitoring; Linux `/dev/uinput`, `/dev/hidraw*`, and `/dev/input/event*` via `scripts/install-linux.sh`).
    - Conflicting mouse utilities running simultaneously (BetterMouse, Logi Options+, LinearMouse, Mos, Solaar, MessagesThumbSwipe) — warn the user before starting `detent run` so two event taps don't fight each other.
+   - On macOS, a Bluetooth MX Master 4 exposes HID++ on its mouse interface. Set `detent config set device.match_product "MX Master 4"` when targeting it. Confirm `detent status --json` shows an awake active device at index 255. Terminal permissions can differ from the launch agent’s permissions.
    - Co-resident Bolt receiver devices (e.g., an MX Mechanical keyboard on the same receiver) — verify `device.match_product` targets only the mouse.
 
 2. **Inspect current state & schema**:

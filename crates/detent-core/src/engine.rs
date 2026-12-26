@@ -114,6 +114,11 @@ impl DetentEngine {
         self.gesture_btn.pressed
     }
 
+    /// A disconnected mouse cannot send a button-up. Do not synthesize a click.
+    pub fn cancel_gesture_button(&mut self) {
+        self.gesture_btn.reset();
+    }
+
     pub fn last_app(&self) -> &AppContext {
         &self.last_app
     }
@@ -710,6 +715,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn disconnect_cancels_a_held_gesture_without_a_click() {
+        let mut engine = DetentEngine::new(Config::default(), true);
+        let button = |pressed| InputEvent::GestureButton {
+            pressed,
+            app: AppContext::default(),
+            cursor: (0.0, 0.0),
+            timestamp_ms: 1,
+        };
+        engine.handle_input(button(true));
+        assert!(engine.is_gesture_button_held());
+        engine.cancel_gesture_button();
+        assert!(!engine.is_gesture_button_held());
+        assert!(engine.handle_input(button(false)).is_empty());
     }
 
     #[test]

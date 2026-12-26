@@ -13,7 +13,7 @@
 1. **Agent-native by design.** Instead of clicking through 8 tabs of cryptic sliders and binary plists, install `detent`'s built-in skill (`detent skill install`) and tell your agent what feels off (*"make Cmd+Scroll zoom 30% faster in Ponzu without changing vertical scroll, and let my thumb wheel swipe-to-reply in Messages"*). `detent` gives agents structured JSON commands (`doctor`, `devices`, `schema`, `explain`, `monitor`, `config set`, `rollback`) with automatic config snapshots so no tweak can ever break your mouse.
 2. **Decoupled physics.** Vertical wheel, horizontal thumb wheel, `Cmd/Ctrl+Scroll` pinch zoom, middle-click inertial pan, and optional pointer acceleration each run on independent integrators. Tuning zoom never corrupts vertical scrolling.
 3. **Per-app thumb wheel modes.** Keep continuous optical horizontal panning globally (Ponzu, Figma, browsers) while automatically emitting native phased trackpad two-finger swipes in Apple Messages and Mail.
-4. **First-class Logitech HID++ 2.0 + universal mouse support.** Speaks HID++ 2.0 (`0x2111` SmartShift/Free-Spin, `0x2121` 8× Hi-Res Wheel, `0x2150` Diverted Thumb Wheel, `0x1004` Battery) directly to mice like the MX Master 3S over Logi Bolt/Unifying — explicitly skipping paired keyboards on the same receiver, and automatically re-arming volatile hardware settings on wake. Standard USB/Bluetooth mice also get the full smooth-scroll, zoom, middle-pan, and pointer engine.
+4. **First-class Logitech HID++ 2.0 + universal mouse support.** Speaks HID++ 2.0 (`0x2111` SmartShift/Free-Spin, `0x2121` 8× Hi-Res Wheel, `0x2150` Diverted Thumb Wheel, `0x1004` Battery) directly to mice like the MX Master 4 over direct Bluetooth on macOS and the MX Master 3S over Logi Bolt/Unifying — explicitly skipping paired keyboards on the same receiver, and automatically re-arming volatile hardware settings on wake. Standard USB/Bluetooth mice also get the full smooth-scroll, zoom, middle-pan, and pointer engine.
 5. **Cross-platform feel from one file.** Sync `~/.config/detent/config.toml` via git dotfiles across macOS, Linux, and Windows using `zoom.modifier = "primary"` and multi-OS app matchers.
 
 ## Quick Start
@@ -44,6 +44,19 @@ macOS ties Accessibility (renamed **Device Control and Data Access** in macOS 27
 ./scripts/bundle-macos.sh
 ./scripts/install-launchagent.sh
 ```
+
+### MX Master 4 over Bluetooth on macOS
+
+Pair the mouse in macOS Bluetooth settings. With the daemon installed, select it without changing the rest of your profile:
+
+```bash
+detent config set device.match_product "MX Master 4"
+detent status --json
+```
+
+Allow Detent in **Privacy & Security → Accessibility** and **Input Monitoring**. After a few seconds, look for an awake `active_device` named `MX Master 4` with `device_index` 255 (direct HID++). A terminal running `detent devices` may have different permissions from the launch agent. Check the daemon with `status` before troubleshooting its permissions.
+
+The mouse shares one Bluetooth interface between normal mouse input and HID++ long reports. Detent uses that interface for wheel mode, high-resolution scrolling, thumb wheel, the dedicated gesture button and battery discovery. It reopens the device after a Bluetooth reconnect. The separate Haptic Sense Panel retains its native behavior.
 
 ### Linux (Arch / Omarchy / Hyprland / Wayland / X11)
 

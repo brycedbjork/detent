@@ -32,7 +32,7 @@ pub const FEATURE_SMARTSHIFT_ENHANCED: u16 = 0x2111;
 pub const FEATURE_HIRES_WHEEL: u16 = 0x2121;
 pub const FEATURE_THUMB_WHEEL: u16 = 0x2150;
 pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
-/// Logitech MX Master 3 / 3S flat thumb gesture button CID (`195`).
+/// Logitech MX Master 3 / 3S / 4 dedicated gesture button CID (`195`).
 pub const CID_GESTURE_BUTTON: u16 = 0x00C3;
 
 #[derive(Debug, Error)]
@@ -530,7 +530,7 @@ impl HidppClient {
                 0x02
             };
             let cid = CID_GESTURE_BUTTON.to_be_bytes();
-            let _ = Self::request(
+            let result = Self::request(
                 transport,
                 device.device_index,
                 idx,
@@ -538,6 +538,12 @@ impl HidppClient {
                 &[cid[0], cid[1], divert_flags, 0x00, 0x00],
                 250,
             );
+            // Other Logitech devices may expose 0x1B04 without a gesture
+            // button. On the Master 4 this is a required part of diversion.
+            if cfg.divert_gesture_button && device.name.to_ascii_lowercase().contains("mx master 4")
+            {
+                result?;
+            }
         }
 
         Ok(())
@@ -687,6 +693,70 @@ impl HidppClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_mx_master_4_discovery_configuration_and_release() {
+        #[derive(Default)]
+        struct Bluetooth(std::sync::Mutex<Vec<[u8; 7]>>);
+        impl HidTransport for Bluetooth {
+            fn send(&self, _: &[u8]) -> Result<(), HidError> {
+                unreachable!()
+            }
+
+            fn send_and_recv(&self, packet: &[u8], _: u32) -> Result<Vec<u8>, HidError> {
+                assert_eq!(packet.len(), LONG_REPORT_LEN);
+                assert_eq!(&packet[..2], &[REPORT_ID_LONG, 0xff]);
+                let mut reply = packet.to_vec();
+                match (packet[2], packet[3] >> 4) {
+                    (0, 1) => reply[4..7].copy_from_slice(&[4, 5, 0x5a]),
+                    (0, 0) => {
+                        reply[4] = match u16::from_be_bytes([packet[4], packet[5]]) {
+                            FEATURE_DEVICE_NAME => 5,
+                            FEATURE_UNIFIED_BATTERY => 7,
+                            FEATURE_SMARTSHIFT_ENHANCED => 11,
+                            FEATURE_HIRES_WHEEL => 12,
+                            FEATURE_THUMB_WHEEL => 13,
+                            FEATURE_REPROG_CONTROLS_V4 => 14,
+                            _ => 0,
+                        };
+                    }
+                    (5, 0) => reply[4] = 11,
+                    (5, 1) => reply[4..15].copy_from_slice(b"MX Master 4"),
+                    (5, 2) => reply[4] = 3,
+                    (7, 1) => reply[4] = 83,
+                    _ => self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .push(packet[2..9].try_into().unwrap()),
+                }
+                Ok(reply)
+            }
+        }
+        let bt = Bluetooth::default();
+        let dev = HidppClient::probe_slot(&bt, 0xff).unwrap().unwrap();
+        assert_eq!(dev.device_type, DeviceType::Mouse);
+        assert_eq!(dev.battery_percent, Some(83));
+        let cfg = DeviceConfig {
+            match_product: Some("MX Master 4".into()),
+            ..Default::default()
+        };
+        assert!(dev.matches_target(&cfg));
+        HidppClient::apply_config(&bt, &dev, &cfg).unwrap();
+        HidppClient::release_device(&bt, &dev);
+        assert_eq!(
+            *bt.0.lock().unwrap(),
+            [
+                [11, 0x2a, 1, 255, 255, 50, 0],
+                [12, 0x2a, 2, 0, 0, 0, 0],
+                [13, 0x2a, 1, 0, 0, 0, 0],
+                [14, 0x3a, 0, 0xc3, 3, 0, 0],
+                [14, 0x3a, 0, 0xc3, 2, 0, 0],
+                [13, 0x2a, 0, 0, 0, 0, 0],
+                [12, 0x2a, 0, 0, 0, 0, 0],
+            ]
+        );
+    }
 
     #[test]
     fn bolt_keyboard_is_skipped_and_mx_master_matched() {
