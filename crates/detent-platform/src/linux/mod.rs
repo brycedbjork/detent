@@ -28,7 +28,7 @@ use detent_core::events::{
     AppContext, DockSwipeAxis, GesturePhase, InputEvent, Modifiers, OutputAction, WheelSource,
 };
 use detent_core::hidpp::{
-    CID_GESTURE_BUTTON, HidError, HidTransport, HidppClient, HidppEvent, LOGITECH_VID, ProbedDevice,
+    HidError, HidTransport, HidppClient, HidppEvent, LOGITECH_VID, ProbedDevice,
 };
 use tracing::{info, warn};
 
@@ -1638,7 +1638,10 @@ pub fn run_daemon(
                                     }
                                 }
                                 HidppEvent::DivertedButtons { cids, .. } => {
-                                    let now_held = cids.contains(&CID_GESTURE_BUTTON);
+                                    let now_held = detent_core::hidpp::gesture_held(
+                                        &cids,
+                                        &engine.lock().unwrap().config_snapshot().device,
+                                    );
                                     if now_held != gesture_held {
                                         gesture_held = now_held;
                                         let app = hypr.active_app();

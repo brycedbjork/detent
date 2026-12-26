@@ -546,6 +546,7 @@ fn main() -> Result<()> {
             cfg.device.hi_res_wheel = false;
             cfg.device.divert_thumb = false;
             cfg.device.divert_gesture_button = false;
+            cfg.device.divert_haptic_panel = false;
             cfg.device.wheel_mode = WheelMode::Ratchet;
             let dev = detent_platform::apply_hardware_config(&cfg)?;
             println!(

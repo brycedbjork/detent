@@ -597,6 +597,20 @@ static void post_ctrl_arrow_key(CGKeyCode keycode) {
 typedef void (*CoreDockSendNotificationFn)(CFStringRef notification, void *unknown);
 
 void detent_macos_trigger_system_gesture(int32_t action) {
+    // The physical button reports arrive on an IOKit thread. Dispatch the
+    // built-in Mission Control application through AppKit on the main thread.
+    if (action == 1) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSURL *url = [NSURL fileURLWithPath:@"/System/Applications/Mission Control.app"];
+            [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
+                configuration:[NSWorkspaceOpenConfiguration configuration]
+                completionHandler:^(NSRunningApplication *app, NSError *error) {
+                    (void)app;
+                    if (error) NSLog(@"[detent] Mission Control: %@", error);
+                }];
+        });
+        return;
+    }
     static CoreDockSendNotificationFn s_fn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -604,9 +618,7 @@ void detent_macos_trigger_system_gesture(int32_t action) {
     });
     if (!s_fn) return;
     CFStringRef notif = NULL;
-    if (action == 1) {
-        notif = CFSTR("com.apple.expose.awake");       // Mission Control
-    } else if (action == 2) {
+    if (action == 2) {
         notif = CFSTR("com.apple.expose.front.awake"); // App Expose
     } else if (action == 3) {
         notif = CFSTR("com.apple.showdesktop.awake");  // Show Desktop

@@ -13,7 +13,8 @@ use detent_core::events::{
     AppContext, DockSwipeAxis, InputEvent, Modifiers, OutputAction, WheelSource,
 };
 use detent_core::hidpp::{
-    CID_GESTURE_BUTTON, HidError, HidTransport, HidppClient, HidppEvent, ProbedDevice,
+    CID_GESTURE_BUTTON, CID_HAPTIC_PANEL, HidError, HidTransport, HidppClient, HidppEvent,
+    ProbedDevice, gesture_held,
 };
 use tracing::{info, warn};
 
@@ -607,12 +608,30 @@ impl MacDaemonContext {
                     };
                 }
                 if let Some((hid, dev)) = find_target(&cfg) {
-                    match HidppClient::apply_config(&hid, &dev, &cfg.device) {
+                    match HidppClient::configure(&hid, &dev, &cfg.device, |feature, err| {
+                        warn!("{} rejected {feature}: {err}", dev.name);
+                        Ok(())
+                    }) {
                         Ok(()) => {
                             info!(
                                 "Configured HID++ device {} (slot {}, battery {:?}%)",
                                 dev.name, dev.device_index, dev.battery_percent
                             );
+                            if dev.name.to_ascii_lowercase().contains("mx master 4") {
+                                for (cid, expected) in [
+                                    (CID_GESTURE_BUTTON, cfg.device.divert_gesture_button),
+                                    (CID_HAPTIC_PANEL, cfg.device.divert_haptic_panel),
+                                ] {
+                                    match HidppClient::diversion_enabled(&hid, &dev, cid) {
+                                        Ok(actual) if actual == expected => {
+                                            info!("Verified CID {cid:#06x} diverted={actual}")
+                                        }
+                                        result => warn!(
+                                            "CID {cid:#06x} expected diverted={expected}, read {result:?}"
+                                        ),
+                                    }
+                                }
+                            }
                             let mut line = format!("{} · {:?}", dev.name, cfg.device.wheel_mode);
                             if let Some(pct) = dev.battery_percent {
                                 line.push_str(&format!(" · {pct}%"));
@@ -689,7 +708,8 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
             }
         }
         HidppEvent::DivertedButtons { cids, .. } => {
-            let now_held = cids.contains(&CID_GESTURE_BUTTON);
+            let now_held =
+                gesture_held(&cids, &dctx.engine.lock().unwrap().config_snapshot().device);
             let prev_held = dctx.gesture_held.swap(now_held, Ordering::SeqCst);
             if now_held != prev_held {
                 unsafe { detent_macos_set_gesture_held(now_held) };

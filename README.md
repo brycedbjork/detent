@@ -61,7 +61,7 @@ In **System Settings → Privacy & Security**, check both permissions for the in
 
 After a few seconds, look for an awake `active_device` named `MX Master 4` with `device_index` 255 (direct HID++). A terminal running `detent devices` may have different permissions from the launch agent. Check the daemon with `status` before troubleshooting its permissions.
 
-The mouse shares one Bluetooth interface between normal mouse input and HID++ long reports. Detent uses that interface for wheel mode, high-resolution scrolling, thumb wheel, the dedicated gesture button and battery discovery. It reopens the device after a Bluetooth reconnect. The separate Haptic Sense Panel retains its native behavior.
+The mouse shares one Bluetooth interface between normal mouse input and HID++ long reports. Detent uses that interface for wheel mode, high-resolution scrolling, thumb wheel, the dedicated gesture button and battery discovery. It reopens the device after a Bluetooth reconnect. The separate Haptic Sense Panel retains its native behavior by default. Run `detent config set device.divert_haptic_panel true` to give the pressure-sensitive thumb rest the same click and drag actions as the dedicated gesture button. Each control can be enabled independently.
 
 ### Linux (Arch / Omarchy / Hyprland / Wayland / X11)
 

@@ -50,6 +50,9 @@ detent config set zoom.method ctrl_wheel
 ```
 For app-specific zoom speed (e.g. on infinite canvases like Ponzu or Figma), set `zoom_gain` and/or `zoom_method` under that `[[apps]]` entry.
 
+### MX Master 4 thumb rest and dedicated gesture button
+Use `detent config set device.divert_haptic_panel true` to bind the pressure-sensitive panel (0x01A0) to the existing gesture actions. The dedicated button (0x00C3) uses `device.divert_gesture_button`. Confirm both with `detent monitor --json` and the daemon’s CID readback log. If Input Monitoring stayed tied to an older ad-hoc signature, remove the old row with minus and add the current app with plus.
+
 ### "Flat thumb gesture button (MX Master 3S CID 0x00C3)"
 Configure `[gesture_button]` for click (`mission_control`, `app_expose`, `show_desktop`, `none`) and hold+drag (`sensitivity`, `natural`, `drag_threshold_px`, `freeze_cursor`). On macOS it drives Mission Control, App Exposé, and Space switching; on Linux Hyprland it dispatches workspace switching and scratchpad toggles via Hyprland IPC.
 ```bash

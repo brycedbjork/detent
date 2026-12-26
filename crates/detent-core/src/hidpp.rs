@@ -34,6 +34,13 @@ pub const FEATURE_THUMB_WHEEL: u16 = 0x2150;
 pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
 /// Logitech MX Master 3 / 3S / 4 dedicated gesture button CID (`195`).
 pub const CID_GESTURE_BUTTON: u16 = 0x00C3;
+/// The separate pressure-sensitive thumb rest on MX Master 4.
+pub const CID_HAPTIC_PANEL: u16 = 0x01A0;
+
+pub fn gesture_held(cids: &[u16; 4], cfg: &DeviceConfig) -> bool {
+    (cfg.divert_gesture_button && cids.contains(&CID_GESTURE_BUTTON))
+        || (cfg.divert_haptic_panel && cids.contains(&CID_HAPTIC_PANEL))
+}
 
 #[derive(Debug, Error)]
 pub enum HidError {
@@ -492,60 +499,116 @@ impl HidppClient {
         device: &ProbedDevice,
         cfg: &DeviceConfig,
     ) -> Result<(), HidError> {
-        Self::apply_clutch(
-            transport,
-            device,
-            cfg.wheel_mode,
-            cfg.smartshift_threshold,
-            cfg.torque,
-        )?;
+        Self::configure(transport, device, cfg, |_, error| Err(error))
+    }
 
-        // HiResWheel (0x2121): fn 0x02 = setWheelMode(target=0 [HID], resolution=hi_res, invert=0)
-        if let Some(idx) = device.features.hires_wheel {
-            let mode_byte: u8 = if cfg.hi_res_wheel { 0x02 } else { 0x00 };
-            Self::request(transport, device.device_index, idx, 0x02, &[mode_byte], 250)?;
-        }
+    /// A rejected optional setting must not take unrelated controls offline.
+    /// Daemons can report device errors and continue. Transport errors remain fatal.
+    pub fn configure(
+        transport: &dyn HidTransport,
+        device: &ProbedDevice,
+        cfg: &DeviceConfig,
+        mut rejected: impl FnMut(&'static str, HidError) -> Result<(), HidError>,
+    ) -> Result<(), HidError> {
+        let mut apply = |name, result| match result {
+            Err(error @ HidError::DeviceError(_)) => rejected(name, error),
+            other => other,
+        };
 
-        // ThumbWheel (0x2150): fn 0x02 = setThumbwheelReporting(reporting_mode, invert)
-        // mode 0x00 = native HID, 0x01 = divert HID++ notifications to detent
-        if let Some(idx) = device.features.thumb_wheel {
-            let reporting_mode: u8 = if cfg.divert_thumb { 0x01 } else { 0x00 };
-            let flags: u8 = 0x00; // inversion handled cleanly in detent-core config
-            Self::request(
+        apply(
+            "wheel mode",
+            Self::apply_clutch(
                 transport,
-                device.device_index,
-                idx,
-                0x02,
-                &[reporting_mode, flags],
-                250,
+                device,
+                cfg.wheel_mode,
+                cfg.smartshift_threshold,
+                cfg.torque,
+            ),
+        )?;
+        let slot = device.device_index;
+        if let Some(idx) = device.features.hires_wheel {
+            let mode = if cfg.hi_res_wheel { 0x02 } else { 0 };
+            apply(
+                "high-resolution wheel",
+                Self::request(transport, slot, idx, 2, &[mode], 250).map(|_| ()),
             )?;
         }
-
-        // ReprogControlsV4 (0x1B04): fn 0x03 = setCidReporting(cid_hi, cid_lo, flags, remap_hi, remap_lo)
-        // flags: bit 0 = divert, bit 1 = dvalid -> 0x03 diverts CID 0x00C3 (thumb gesture button), 0x02 restores it.
+        if let Some(idx) = device.features.thumb_wheel {
+            apply(
+                "thumb wheel",
+                Self::request(
+                    transport,
+                    slot,
+                    idx,
+                    2,
+                    &[u8::from(cfg.divert_thumb), 0],
+                    250,
+                )
+                .map(|_| ()),
+            )?;
+        }
         if let Some(idx) = device.features.reprog_controls {
-            let divert_flags: u8 = if cfg.divert_gesture_button {
-                0x03
-            } else {
-                0x02
-            };
-            let cid = CID_GESTURE_BUTTON.to_be_bytes();
-            let result = Self::request(
+            let master4 = device.name.to_ascii_lowercase().contains("mx master 4");
+            let gesture = Self::set_diversion(
                 transport,
-                device.device_index,
+                slot,
                 idx,
-                0x03,
-                &[cid[0], cid[1], divert_flags, 0x00, 0x00],
-                250,
+                CID_GESTURE_BUTTON,
+                cfg.divert_gesture_button,
             );
-            // Other Logitech devices may expose 0x1B04 without a gesture
-            // button. On the Master 4 this is a required part of diversion.
-            if cfg.divert_gesture_button && device.name.to_ascii_lowercase().contains("mx master 4")
-            {
-                result?;
+            // Some older devices expose ReprogControls without a gesture button.
+            if master4 {
+                apply("gesture button", gesture)?;
+                apply(
+                    "haptic thumb panel",
+                    Self::set_diversion(
+                        transport,
+                        slot,
+                        idx,
+                        CID_HAPTIC_PANEL,
+                        cfg.divert_haptic_panel,
+                    ),
+                )?;
             }
         }
+        Ok(())
+    }
 
+    /// Read the temporary diversion flag from ReprogControlsV4.
+    pub fn diversion_enabled(
+        transport: &dyn HidTransport,
+        device: &ProbedDevice,
+        cid: u16,
+    ) -> Result<bool, HidError> {
+        let idx = device
+            .features
+            .reprog_controls
+            .ok_or(HidError::UnsupportedFeature(FEATURE_REPROG_CONTROLS_V4))?;
+        let reply = Self::request(
+            transport,
+            device.device_index,
+            idx,
+            2,
+            &cid.to_be_bytes(),
+            250,
+        )?;
+        if reply[4..6] != cid.to_be_bytes() {
+            return Err(HidError::Malformed);
+        }
+        Ok(reply[6] & 1 != 0)
+    }
+
+    fn set_diversion(
+        transport: &dyn HidTransport,
+        slot: u8,
+        idx: u8,
+        cid: u16,
+        divert: bool,
+    ) -> Result<(), HidError> {
+        let [hi, lo] = cid.to_be_bytes();
+        // ReprogControlsV4 setCidReporting: update temporary diversion only.
+        let flags = 0x02 | u8::from(divert);
+        Self::request(transport, slot, idx, 3, &[hi, lo, flags, 0, 0], 250)?;
         Ok(())
     }
 
@@ -564,18 +627,20 @@ impl HidppClient {
         };
 
         if let Some(idx) = device.features.smartshift_enhanced {
-            // 0x2111 fn 0x02: setRatchetControlMode(wheelMode, autoDisengage, autoDisengageDefault, torque)
+            // Enhanced has THREE fields. Byte 3 is torque, not another
+            // threshold. A duplicate 0xff here makes Master 4 reject free-spin.
+            let capabilities = Self::request(transport, device.device_index, idx, 0, &[], 250)?;
+            let torque = if capabilities[4] & 1 != 0 {
+                torque.clamp(1, 100)
+            } else {
+                0
+            };
             Self::request(
                 transport,
                 device.device_index,
                 idx,
-                0x02,
-                &[
-                    wheel_mode_byte,
-                    auto_disengage,
-                    auto_disengage,
-                    torque.clamp(1, 100),
-                ],
+                2,
+                &[wheel_mode_byte, auto_disengage, torque],
                 250,
             )?;
             return Ok(());
@@ -600,15 +665,22 @@ impl HidppClient {
     /// Revert diverted hardware state cleanly on daemon shutdown so native OS scroll always works.
     pub fn release_device(transport: &dyn HidTransport, device: &ProbedDevice) {
         if let Some(idx) = device.features.reprog_controls {
-            let cid = CID_GESTURE_BUTTON.to_be_bytes();
-            let _ = Self::request(
+            let _ = Self::set_diversion(
                 transport,
                 device.device_index,
                 idx,
-                0x03,
-                &[cid[0], cid[1], 0x02, 0x00, 0x00],
-                150,
+                CID_GESTURE_BUTTON,
+                false,
             );
+            if device.name.to_ascii_lowercase().contains("mx master 4") {
+                let _ = Self::set_diversion(
+                    transport,
+                    device.device_index,
+                    idx,
+                    CID_HAPTIC_PANEL,
+                    false,
+                );
+            }
         }
         if let Some(idx) = device.features.thumb_wheel {
             let _ = Self::request(
@@ -655,7 +727,7 @@ impl HidppClient {
         // Diverted ThumbWheel (0x2150) rotation notification (fn 0x00) — accepts both 7-byte short & 20-byte long
         if let Some(idx) = thumb_feature_idx
             && sub_id == idx
-            && (report[3] >> 4) == 0x00
+            && report[3] == 0x00
             && report.len() >= 6
         {
             let delta = i16::from_be_bytes([report[4], report[5]]);
@@ -673,7 +745,7 @@ impl HidppClient {
         // Diverted ReprogControlsV4 (0x1B04) button event (fn 0x00): up to 4 big-endian u16 CIDs
         if let Some(idx) = reprog_feature_idx
             && sub_id == idx
-            && (report[3] >> 4) == 0x00
+            && report[3] == 0x00
             && report.len() >= 6
         {
             let mut cids = [0u16; 4];
@@ -724,6 +796,8 @@ mod tests {
                     (5, 1) => reply[4..15].copy_from_slice(b"MX Master 4"),
                     (5, 2) => reply[4] = 3,
                     (7, 1) => reply[4] = 83,
+                    (11, 0) => reply[4] = 1,
+                    (11, 2) if packet[6] > 100 => return Err(HidError::DeviceError(2)),
                     _ => self
                         .0
                         .lock()
@@ -739,6 +813,7 @@ mod tests {
         assert_eq!(dev.battery_percent, Some(83));
         let cfg = DeviceConfig {
             match_product: Some("MX Master 4".into()),
+            divert_haptic_panel: true,
             ..Default::default()
         };
         assert!(dev.matches_target(&cfg));
@@ -747,15 +822,98 @@ mod tests {
         assert_eq!(
             *bt.0.lock().unwrap(),
             [
-                [11, 0x2a, 1, 255, 255, 50, 0],
+                [11, 0x2a, 1, 255, 50, 0, 0],
                 [12, 0x2a, 2, 0, 0, 0, 0],
                 [13, 0x2a, 1, 0, 0, 0, 0],
                 [14, 0x3a, 0, 0xc3, 3, 0, 0],
+                [14, 0x3a, 1, 0xa0, 3, 0, 0],
                 [14, 0x3a, 0, 0xc3, 2, 0, 0],
+                [14, 0x3a, 1, 0xa0, 2, 0, 0],
                 [13, 0x2a, 0, 0, 0, 0, 0],
                 [12, 0x2a, 0, 0, 0, 0, 0],
             ]
         );
+    }
+
+    #[test]
+    fn rejected_clutch_does_not_disable_the_thumb_panel() {
+        #[derive(Default)]
+        struct RejectClutch(std::sync::Mutex<Vec<u16>>);
+        impl HidTransport for RejectClutch {
+            fn send(&self, _: &[u8]) -> Result<(), HidError> {
+                unreachable!()
+            }
+            fn send_and_recv(&self, packet: &[u8], _: u32) -> Result<Vec<u8>, HidError> {
+                let mut reply = packet.to_vec();
+                match (packet[2], packet[3] >> 4) {
+                    (17, 0) => reply[4] = 0,
+                    (17, 2) => {
+                        assert_eq!(packet[6], 0); // no torque capability
+                        return Err(HidError::DeviceError(2));
+                    }
+                    (13, 3) => self
+                        .0
+                        .lock()
+                        .unwrap()
+                        .push(u16::from_be_bytes([packet[4], packet[5]])),
+                    (13, 2) => reply[6] = 1,
+                    _ => unreachable!(),
+                }
+                Ok(reply)
+            }
+        }
+        let tx = RejectClutch::default();
+        let dev = ProbedDevice {
+            device_index: 255,
+            wpid: None,
+            awake: true,
+            protocol_major: 4,
+            protocol_minor: 5,
+            name: "MX Master 4".to_string(),
+            device_type: DeviceType::Mouse,
+            battery_percent: None,
+            features: FeatureTable {
+                smartshift_enhanced: Some(17),
+                reprog_controls: Some(13),
+                ..Default::default()
+            },
+        };
+        let cfg = DeviceConfig {
+            divert_haptic_panel: true,
+            ..Default::default()
+        };
+        let mut warnings = Vec::new();
+        HidppClient::configure(&tx, &dev, &cfg, |name, _| {
+            warnings.push(name);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(warnings, ["wheel mode"]);
+        assert_eq!(
+            *tx.0.lock().unwrap(),
+            [CID_GESTURE_BUTTON, CID_HAPTIC_PANEL]
+        );
+        assert!(HidppClient::diversion_enabled(&tx, &dev, CID_HAPTIC_PANEL).unwrap());
+    }
+
+    #[test]
+    fn thumb_panel_press_and_release_use_the_gesture_action() {
+        let mut cfg = DeviceConfig::default();
+        for (cid, expected) in [(0x1a0, true), (0xc3, true), (0x53, false), (0, false)] {
+            let [hi, lo] = (cid as u16).to_be_bytes();
+            let mut report = [0x11, 0xff, 13, 0, hi, lo, 0, 0];
+            let Some(HidppEvent::DivertedButtons { cids, .. }) =
+                HidppClient::parse_notification(&report, None, Some(13))
+            else {
+                panic!()
+            };
+            cfg.divert_haptic_panel = false;
+            assert_eq!(gesture_held(&cids, &cfg), cid == 0xc3);
+            cfg.divert_haptic_panel = true;
+            assert_eq!(gesture_held(&cids, &cfg), expected);
+            report[3] = SW_ID;
+            assert!(HidppClient::parse_notification(&report, None, Some(13)).is_none());
+        }
     }
 
     #[test]
