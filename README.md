@@ -38,7 +38,7 @@ detent run
 
 ### macOS App Bundle & Auto-Start (Recommended)
 
-macOS tracks input permissions using the app’s signing identity. For stable permissions across rebuilds, set `DETENT_SIGN_IDENTITY` to your existing signing identity before running these scripts. The default ad-hoc build can require fresh approval.
+macOS tracks input permissions using the app’s signing identity. For stable permissions across rebuilds, run `./scripts/setup-signing-macos.sh` once: it creates a self-signed certificate in a keychain of its own, and `bundle-macos.sh` uses it from then on. To use a signing identity you already have, set `DETENT_SIGN_IDENTITY` instead. Without either, the ad-hoc build needs fresh approval after every rebuild.
 
 ```bash
 ./scripts/bundle-macos.sh
