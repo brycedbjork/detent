@@ -75,7 +75,7 @@ Install the udev rules (`/dev/uinput`, Logitech `/dev/hidraw*`, `/dev/input/even
 
 | Command | Purpose |
 | --- | --- |
-| `detent doctor --json` | Check OS permissions, receiver visibility, config health, and conflicting apps |
+| `detent doctor --json` | Check OS permissions (this terminal's, plus `daemon.input` for the running daemon), receiver visibility, config health, and conflicting apps |
 | `detent devices --json` | Probe Logitech HID++ 2.0 slots (product name, features, battery) & connected mice |
 | `detent schema` | Emit the full JSON Schema for `config.toml` directly from Rust types |
 | `detent config path \| show \| set <k> <v>` | Inspect or safely mutate `~/.config/detent/config.toml` with automatic snapshots |

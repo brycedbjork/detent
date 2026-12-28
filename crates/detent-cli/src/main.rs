@@ -13,7 +13,7 @@ use detent_core::config::{
 use detent_core::engine::DetentEngine;
 use detent_core::hidpp::ProbedDevice;
 use detent_core::ipc::{DaemonStatus, IpcRequest, IpcResponse};
-use detent_platform::{CheckStatus, DaemonControl, RunOptions};
+use detent_platform::{CheckStatus, DaemonControl, DoctorCheck, RunOptions};
 use notify::{EventKind, RecursiveMode, Watcher};
 use tracing::{info, warn};
 
@@ -445,7 +445,31 @@ fn main() -> Result<()> {
 
         Commands::Doctor { json } => {
             let config_ok = store.load().is_ok();
-            let report = detent_platform::run_doctor(store.path(), config_ok);
+            let mut report = detent_platform::run_doctor(store.path(), config_ok);
+            // The checks above speak for this terminal; the daemon has its own permissions.
+            if let Ok(IpcResponse::DaemonStatus(DaemonStatus {
+                input_active: Some(active),
+                ..
+            })) = ipc_server::send_request(&store.socket_path(), &IpcRequest::Status)
+            {
+                report.checks.push(DoctorCheck {
+                    id: "daemon.input".into(),
+                    status: if active {
+                        CheckStatus::Ok
+                    } else {
+                        CheckStatus::Error
+                    },
+                    summary: if active {
+                        "The running daemon receives mouse events".into()
+                    } else {
+                        "The running daemon receives no mouse events, so nothing is smoothed"
+                            .into()
+                    },
+                    hint: (!active).then(|| {
+                        "On macOS, grant Accessibility to Detent.app. After a rebuild, remove its old row with minus and add the app again with plus.".into()
+                    }),
+                });
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -475,6 +499,11 @@ fn main() -> Result<()> {
                             "detent running (pid {}, paused={}, os={})",
                             st.pid, st.paused, st.os
                         );
+                        if st.input_active == Some(false) {
+                            println!(
+                                "  waiting for permission: no mouse events yet (see `detent doctor`)"
+                            );
+                        }
                         println!("  config: {}", st.config_path);
                         println!("  active app: {}", st.active_app);
                         if let Some(dev) = st.active_device {
@@ -701,6 +730,7 @@ fn main() -> Result<()> {
                     IpcResponse::DaemonStatus(DaemonStatus {
                         running: true,
                         paused: eng.is_paused(),
+                        input_active: detent_platform::input_active(),
                         pid: std::process::id(),
                         os: detent_platform::current_os_name().to_string(),
                         config_path: ipc_store.path().display().to_string(),
