@@ -1638,17 +1638,17 @@ pub fn run_daemon(
                                     }
                                 }
                                 HidppEvent::DivertedButtons { cids, .. } => {
-                                    let now_held = detent_core::hidpp::gesture_held(
+                                    let held = detent_core::hidpp::held_thumb_button(
                                         &cids,
                                         &engine.lock().unwrap().config_snapshot().device,
                                     );
-                                    if now_held != gesture_held {
-                                        gesture_held = now_held;
+                                    if held.is_some() != gesture_held {
+                                        gesture_held = held.is_some();
                                         let app = hypr.active_app();
                                         let actions = {
                                             let mut eng = engine.lock().unwrap();
                                             eng.handle_input(InputEvent::GestureButton {
-                                                pressed: now_held,
+                                                held,
                                                 app,
                                                 cursor: (0.0, 0.0),
                                                 timestamp_ms: now_ms(),

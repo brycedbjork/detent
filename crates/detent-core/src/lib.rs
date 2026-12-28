@@ -21,7 +21,7 @@ pub use config::{Config, ConfigError, ConfigStore, EffectiveProfile};
 pub use engine::DetentEngine;
 pub use events::{
     AppContext, GesturePhase, InputEvent, Modifiers, OutputAction, SYNTHETIC_EVENT_TAG,
-    TelemetryRecord, WheelSource,
+    TelemetryRecord, ThumbButton, WheelSource,
 };
 pub use hidpp::{DeviceType, HidError, HidTransport, HidppClient, HidppEvent, ProbedDevice};
 pub use ipc::{IpcRequest, IpcResponse};

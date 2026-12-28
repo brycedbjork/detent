@@ -127,6 +127,8 @@ pub struct Config {
     /// Hardware thumb gesture button (MX Master 3S flat thumb button): click for Mission Control,
     /// hold + drag for live 3-finger Mission Control / App Exposé / Space switching.
     pub gesture_button: GestureButtonConfig,
+    /// MX Master 4 Haptic Sense Panel (the large thumb pad). Needs `device.divert_haptic_panel`.
+    pub haptic_panel: HapticPanelConfig,
     /// Optional cross-OS pointer acceleration curve.
     pub pointer: PointerConfig,
     /// Per-application rule overrides matched across macOS bundle IDs, Linux WM_CLASS, and Windows exe names.
@@ -143,6 +145,7 @@ impl Default for Config {
             zoom: ZoomConfig::default(),
             middle_pan: MiddlePanConfig::default(),
             gesture_button: GestureButtonConfig::default(),
+            haptic_panel: HapticPanelConfig::default(),
             pointer: PointerConfig::default(),
             apps: Vec::new(),
         }
@@ -167,7 +170,7 @@ pub struct DeviceConfig {
     pub divert_thumb: bool,
     /// Divert the flat thumb gesture button (HID++ `0x1B04` CID `0x00C3`) for Mission Control & drag gestures.
     pub divert_gesture_button: bool,
-    /// Route the MX Master 4 Haptic Sense Panel (CID 0x01A0) to the same gesture actions.
+    /// Divert the MX Master 4 Haptic Sense Panel (CID `0x01A0`) for `[haptic_panel]` clicks & drag gestures.
     pub divert_haptic_panel: bool,
     /// Automatically re-apply volatile HID++ settings after OS sleep or wireless reconnect.
     pub rearm_on_wake: bool,
@@ -348,6 +351,23 @@ impl Default for GestureButtonConfig {
     }
 }
 
+/// Click action for the MX Master 4 thumb pad, separate from the small gesture button above it.
+/// The whole pad is one button. Holding it and dragging uses the `[gesture_button]` drag settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct HapticPanelConfig {
+    /// Action performed on a quick click of the panel.
+    pub click_action: GestureAction,
+}
+
+impl Default for HapticPanelConfig {
+    fn default() -> Self {
+        Self {
+            click_action: GestureAction::MissionControl,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MiddlePanConfig {
@@ -425,6 +445,7 @@ pub struct EffectiveProfile {
     pub zoom: ZoomConfig,
     pub middle_pan: MiddlePanConfig,
     pub gesture_button: GestureButtonConfig,
+    pub haptic_panel: HapticPanelConfig,
     pub pointer: PointerConfig,
 }
 
@@ -519,6 +540,7 @@ impl Config {
             zoom: self.zoom.clone(),
             middle_pan: self.middle_pan.clone(),
             gesture_button: self.gesture_button.clone(),
+            haptic_panel: self.haptic_panel.clone(),
             pointer: self.pointer.clone(),
         };
 
