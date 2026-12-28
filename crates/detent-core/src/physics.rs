@@ -331,9 +331,79 @@ pub fn shape_pointer_delta(dx: f64, dy: f64, cfg: &PointerConfig) -> (f64, f64) 
     (dx * scale, dy * scale)
 }
 
+/// Turns fractional scroll steps into the whole pixels an OS scroll event carries,
+/// keeping what rounding leaves over for the next step so gentle rolls and the tail
+/// of a glide still move the page.
+#[derive(Debug, Default)]
+pub struct PixelCarry {
+    x: f64,
+    y: f64,
+}
+
+impl PixelCarry {
+    pub const fn new() -> Self {
+        Self { x: 0.0, y: 0.0 }
+    }
+
+    /// Whole pixels to emit now for a step of (`dx`, `dy`).
+    pub fn take(&mut self, dx: f64, dy: f64) -> (f64, f64) {
+        (Self::axis(&mut self.x, dx), Self::axis(&mut self.y, dy))
+    }
+
+    fn axis(carry: &mut f64, delta: f64) -> f64 {
+        if delta == 0.0 {
+            return 0.0;
+        }
+        // A reversal starts clean instead of first paying back the old direction.
+        if *carry * delta < 0.0 {
+            *carry = 0.0;
+        }
+        let total = *carry + delta;
+        // Truncate, so the remainder always points the way the wheel is going.
+        let whole = total.trunc();
+        *carry = total - whole;
+        whole
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gentle_roll_keeps_every_pixel_after_rounding() {
+        let cfg = VerticalConfig {
+            base_speed: 0.35,
+            acceleration: 2.0,
+            glide_ms: 140,
+            ..Default::default()
+        };
+        let mut wheel = VerticalIntegrator::default();
+        let mut carry = PixelCarry::new();
+        let (mut physics, mut emitted, mut rounded_alone) = (0.0, 0.0, 0.0);
+        for frame in 0..240u64 {
+            if frame < 120 {
+                wheel.push(0.1, true, false, (0.0, 0.0), 1000 + frame * 8, &cfg);
+            }
+            if let Some((dy, _, _)) = wheel.step(8.33, &cfg) {
+                physics += dy;
+                emitted += carry.take(0.0, dy).1;
+                rounded_alone += dy.round();
+            }
+        }
+        assert!(physics > 10.0);
+        assert!((0.0..1.0).contains(&(physics - emitted)));
+        // Rounding each step by itself used to swallow this whole roll.
+        assert_eq!(rounded_alone, 0.0);
+    }
+
+    #[test]
+    fn pixel_carry_drops_the_remainder_on_reversal() {
+        let mut carry = PixelCarry::new();
+        assert_eq!(carry.take(0.4, 0.4), (0.0, 0.0));
+        assert_eq!(carry.take(0.0, -0.75), (0.0, 0.0));
+        assert_eq!(carry.take(0.75, -0.5), (1.0, -1.0));
+    }
 
     #[test]
     fn vertical_integrator_settles_and_respects_shift_boost() {

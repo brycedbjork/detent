@@ -24,6 +24,10 @@ pub enum IpcRequest {
 pub struct DaemonStatus {
     pub running: bool,
     pub paused: bool,
+    /// False while the daemon waits for OS permission: it is running but shapes nothing.
+    /// Absent from daemons older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_active: Option<bool>,
     pub pid: u32,
     pub os: String,
     pub config_path: String,

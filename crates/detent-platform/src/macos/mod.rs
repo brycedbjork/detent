@@ -16,6 +16,7 @@ use detent_core::hidpp::{
     CID_GESTURE_BUTTON, CID_HAPTIC_PANEL, HidError, HidTransport, HidppClient, HidppEvent,
     ProbedDevice, gesture_held,
 };
+use detent_core::physics::PixelCarry;
 use tracing::{info, warn};
 
 use crate::{
@@ -482,6 +483,17 @@ fn restore_pointer_defaults() {
     }
 }
 
+/// Shared by the event tap, display link and HID threads, which all emit scroll.
+static SCROLL_CARRY: Mutex<PixelCarry> = Mutex::new(PixelCarry::new());
+
+/// Whether the running daemon receives mouse events (macOS withholds them until
+/// Accessibility is granted to this exact build).
+static TAP_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn input_active() -> bool {
+    TAP_ACTIVE.load(Ordering::SeqCst)
+}
+
 fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
     if dry_run {
         return;
@@ -493,9 +505,12 @@ fn dispatch_actions(actions: Vec<OutputAction>, dry_run: bool) {
                 dy,
                 cursor,
                 natural,
-            } => unsafe {
-                detent_macos_emit_scroll(dx, dy, cursor.0, cursor.1, natural);
-            },
+            } => {
+                let (dx, dy) = SCROLL_CARRY.lock().unwrap().take(dx, dy);
+                if dx != 0.0 || dy != 0.0 {
+                    unsafe { detent_macos_emit_scroll(dx, dy, cursor.0, cursor.1, natural) };
+                }
+            }
             OutputAction::CtrlWheelZoom { dy, cursor } => unsafe {
                 detent_macos_emit_ctrl_wheel_zoom(dy, cursor.0, cursor.1);
             },
@@ -972,6 +987,7 @@ extern "C" fn on_tick_cb(ctx: *mut c_void, dt_ms: f64, ts_ms: u64) -> bool {
 
 extern "C" fn on_tap_ready_cb(ctx: *mut c_void) {
     let dctx = unsafe { &*(ctx as *const MacDaemonContext) };
+    TAP_ACTIVE.store(true, Ordering::SeqCst);
     info!("CGEventTap active — configuring Logitech HID++ hardware");
     dctx.schedule_probe();
 }
