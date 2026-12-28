@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::config::{DeviceConfig, WheelMode};
+use crate::events::ThumbButton;
 
 /// Logitech USB Vendor ID.
 pub const LOGITECH_VID: u16 = 0x046D;
@@ -34,12 +35,18 @@ pub const FEATURE_THUMB_WHEEL: u16 = 0x2150;
 pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
 /// Logitech MX Master 3 / 3S / 4 dedicated gesture button CID (`195`).
 pub const CID_GESTURE_BUTTON: u16 = 0x00C3;
-/// The separate pressure-sensitive thumb rest on MX Master 4.
+/// The separate pressure-sensitive panel at the base of the MX Master 4 thumb rest.
 pub const CID_HAPTIC_PANEL: u16 = 0x01A0;
 
-pub fn gesture_held(cids: &[u16; 4], cfg: &DeviceConfig) -> bool {
-    (cfg.divert_gesture_button && cids.contains(&CID_GESTURE_BUTTON))
-        || (cfg.divert_haptic_panel && cids.contains(&CID_HAPTIC_PANEL))
+/// The diverted thumb button held in a report. The gesture button wins if both are down.
+pub fn held_thumb_button(cids: &[u16; 4], cfg: &DeviceConfig) -> Option<ThumbButton> {
+    if cfg.divert_gesture_button && cids.contains(&CID_GESTURE_BUTTON) {
+        Some(ThumbButton::Gesture)
+    } else if cfg.divert_haptic_panel && cids.contains(&CID_HAPTIC_PANEL) {
+        Some(ThumbButton::HapticPanel)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Error)]
@@ -897,9 +904,15 @@ mod tests {
     }
 
     #[test]
-    fn thumb_panel_press_and_release_use_the_gesture_action() {
+    fn thumb_panel_and_gesture_button_are_told_apart() {
         let mut cfg = DeviceConfig::default();
-        for (cid, expected) in [(0x1a0, true), (0xc3, true), (0x53, false), (0, false)] {
+        let gesture = Some(ThumbButton::Gesture);
+        for (cid, panel_off, panel_on) in [
+            (0x1a0, None, Some(ThumbButton::HapticPanel)),
+            (0xc3, gesture, gesture),
+            (0x53, None, None),
+            (0, None, None),
+        ] {
             let [hi, lo] = (cid as u16).to_be_bytes();
             let mut report = [0x11, 0xff, 13, 0, hi, lo, 0, 0];
             let Some(HidppEvent::DivertedButtons { cids, .. }) =
@@ -908,9 +921,9 @@ mod tests {
                 panic!()
             };
             cfg.divert_haptic_panel = false;
-            assert_eq!(gesture_held(&cids, &cfg), cid == 0xc3);
+            assert_eq!(held_thumb_button(&cids, &cfg), panel_off);
             cfg.divert_haptic_panel = true;
-            assert_eq!(gesture_held(&cids, &cfg), expected);
+            assert_eq!(held_thumb_button(&cids, &cfg), panel_on);
             report[3] = SW_ID;
             assert!(HidppClient::parse_notification(&report, None, Some(13)).is_none());
         }

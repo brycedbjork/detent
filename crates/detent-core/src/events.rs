@@ -62,6 +62,17 @@ pub enum WheelSource {
     ThumbWheel,
 }
 
+/// Thumb buttons that click for a system action and drag for 3-finger gestures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbButton {
+    /// Dedicated gesture button (CID `0x00C3`). On MX Master 4 it sits forward of Back/Forward.
+    #[default]
+    Gesture,
+    /// MX Master 4 Haptic Sense Panel (CID `0x01A0`) at the base of the thumb rest.
+    HapticPanel,
+}
+
 /// OS-agnostic input events fed from `detent-platform` into [`crate::DetentEngine`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -85,9 +96,9 @@ pub enum InputEvent {
         cursor: (f64, f64),
         timestamp_ms: u64,
     },
-    /// Hardware thumb gesture button press/release (e.g. MX Master 3S CID `0x00C3`).
+    /// Hardware thumb button press (`Some`) or release of every thumb button (`None`).
     GestureButton {
-        pressed: bool,
+        held: Option<ThumbButton>,
         app: AppContext,
         cursor: (f64, f64),
         timestamp_ms: u64,

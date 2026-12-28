@@ -14,7 +14,7 @@ use detent_core::events::{
 };
 use detent_core::hidpp::{
     CID_GESTURE_BUTTON, CID_HAPTIC_PANEL, HidError, HidTransport, HidppClient, HidppEvent,
-    ProbedDevice, gesture_held,
+    ProbedDevice, held_thumb_button,
 };
 use detent_core::physics::PixelCarry;
 use tracing::{info, warn};
@@ -723,8 +723,9 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
             }
         }
         HidppEvent::DivertedButtons { cids, .. } => {
-            let now_held =
-                gesture_held(&cids, &dctx.engine.lock().unwrap().config_snapshot().device);
+            let held =
+                held_thumb_button(&cids, &dctx.engine.lock().unwrap().config_snapshot().device);
+            let now_held = held.is_some();
             let prev_held = dctx.gesture_held.swap(now_held, Ordering::SeqCst);
             if now_held != prev_held {
                 unsafe { detent_macos_set_gesture_held(now_held) };
@@ -757,7 +758,7 @@ extern "C" fn hid_notify_trampoline(ctx: *mut c_void, report: *const u8, len: us
                 let actions = {
                     let mut eng = dctx.engine.lock().unwrap();
                     eng.handle_input(InputEvent::GestureButton {
-                        pressed: now_held,
+                        held,
                         app,
                         cursor: (cx, cy),
                         timestamp_ms: now_ms,

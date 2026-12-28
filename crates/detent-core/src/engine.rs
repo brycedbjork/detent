@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use crate::config::{Config, EffectiveProfile, GestureAction, ThumbMode, ZoomModifier};
 use crate::events::{
     AppContext, DockSwipeAxis, GesturePhase, InputEvent, Modifiers, OutputAction, TelemetryRecord,
-    WheelSource,
+    ThumbButton, WheelSource,
 };
 use crate::gesture::{PinchZoomFsm, TrackpadSwipeFsm};
 use crate::physics::{
@@ -16,11 +16,13 @@ use crate::physics::{
 
 const TELEMETRY_RING_CAPACITY: usize = 256;
 
-/// State machine for the MX Master 3S thumb gesture button (click = Mission Control,
-/// hold + drag = live 3-finger DockSwipe for Mission Control / App Exposé / Spaces).
+/// State machine for the thumb gesture button and MX Master 4 haptic panel (each has its own
+/// click action, hold + drag = live 3-finger DockSwipe for Mission Control / App Exposé / Spaces).
 #[derive(Debug, Default)]
 struct GestureButtonState {
     pressed: bool,
+    /// The button that started this press; it decides the click action.
+    button: ThumbButton,
     accum_x: f64,
     accum_y: f64,
     locked_axis: Option<DockSwipeAxis>,
@@ -324,7 +326,7 @@ impl DetentEngine {
             }
 
             InputEvent::GestureButton {
-                pressed,
+                held,
                 app,
                 timestamp_ms,
                 ..
@@ -333,16 +335,17 @@ impl DetentEngine {
                 let profile = cfg.resolve_for_app(&app);
                 if !profile.gesture_button.enabled {
                     self.gesture_btn.reset();
-                } else if pressed {
+                } else if let Some(button) = held {
                     self.gesture_btn.reset();
                     self.gesture_btn.pressed = true;
+                    self.gesture_btn.button = button;
                     self.gesture_btn.natural = profile.gesture_button.natural;
                     self.record(
                         timestamp_ms,
                         "gesture_button",
                         &app,
-                        "gesture_button down".to_string(),
-                        "armed (click=Mission Control, drag=3-finger swipe)".to_string(),
+                        format!("{button:?} down"),
+                        "armed (click or drag)".to_string(),
                     );
                 } else if self.gesture_btn.pressed {
                     if let Some(axis) = self.gesture_btn.locked_axis {
@@ -371,16 +374,22 @@ impl DetentEngine {
                                 self.gesture_btn.origin_offset
                             ),
                         );
-                    } else if profile.gesture_button.click_action != GestureAction::None {
-                        let action = profile.gesture_button.click_action;
-                        actions.push(OutputAction::SystemGesture { action });
-                        self.record(
-                            timestamp_ms,
-                            "gesture_button",
-                            &app,
-                            "gesture_button click".to_string(),
-                            format!("SystemGesture({action:?})"),
-                        );
+                    } else {
+                        let button = self.gesture_btn.button;
+                        let action = match button {
+                            ThumbButton::Gesture => profile.gesture_button.click_action,
+                            ThumbButton::HapticPanel => profile.haptic_panel.click_action,
+                        };
+                        if action != GestureAction::None {
+                            actions.push(OutputAction::SystemGesture { action });
+                            self.record(
+                                timestamp_ms,
+                                "gesture_button",
+                                &app,
+                                format!("{button:?} click"),
+                                format!("SystemGesture({action:?})"),
+                            );
+                        }
                     }
                     self.gesture_btn.reset();
                 }
@@ -720,17 +729,60 @@ mod tests {
     #[test]
     fn disconnect_cancels_a_held_gesture_without_a_click() {
         let mut engine = DetentEngine::new(Config::default(), true);
-        let button = |pressed| InputEvent::GestureButton {
-            pressed,
+        let button = |held| InputEvent::GestureButton {
+            held,
             app: AppContext::default(),
             cursor: (0.0, 0.0),
             timestamp_ms: 1,
         };
-        engine.handle_input(button(true));
+        engine.handle_input(button(Some(ThumbButton::Gesture)));
         assert!(engine.is_gesture_button_held());
         engine.cancel_gesture_button();
         assert!(!engine.is_gesture_button_held());
-        assert!(engine.handle_input(button(false)).is_empty());
+        assert!(engine.handle_input(button(None)).is_empty());
+    }
+
+    #[test]
+    fn each_thumb_button_has_its_own_click_and_shares_the_drag() {
+        let event = |held| InputEvent::GestureButton {
+            held,
+            app: AppContext::default(),
+            cursor: (0.0, 0.0),
+            timestamp_ms: 1,
+        };
+        // A config written before `[haptic_panel]` existed gets App Exposé on the panel.
+        let cfg: Config = toml::from_str("[device]\ndivert_haptic_panel = true").unwrap();
+        let mut engine = DetentEngine::new(cfg, true);
+        for (button, action) in [
+            (ThumbButton::HapticPanel, GestureAction::AppExpose),
+            (ThumbButton::Gesture, GestureAction::MissionControl),
+        ] {
+            assert!(engine.handle_input(event(Some(button))).is_empty());
+            assert_eq!(
+                engine.handle_input(event(None)),
+                [OutputAction::SystemGesture { action }]
+            );
+        }
+
+        engine.handle_input(event(Some(ThumbButton::HapticPanel)));
+        let drag = engine.handle_input(InputEvent::PointerMove {
+            dx: 30.0,
+            dy: 0.0,
+            app: AppContext::default(),
+            cursor: (0.0, 0.0),
+            timestamp_ms: 2,
+        });
+        assert!(matches!(
+            drag[..],
+            [OutputAction::DockSwipe {
+                axis: DockSwipeAxis::Horizontal,
+                ..
+            }]
+        ));
+        assert!(matches!(
+            engine.handle_input(event(None))[..],
+            [OutputAction::DockSwipe { .. }]
+        ));
     }
 
     #[test]
@@ -745,7 +797,7 @@ mod tests {
         assert!(
             engine
                 .handle_input(InputEvent::GestureButton {
-                    pressed: true,
+                    held: Some(ThumbButton::Gesture),
                     app: app.clone(),
                     cursor: (500.0, 500.0),
                     timestamp_ms: 1000,
@@ -753,7 +805,7 @@ mod tests {
                 .is_empty()
         );
         let click = engine.handle_input(InputEvent::GestureButton {
-            pressed: false,
+            held: None,
             app: app.clone(),
             cursor: (500.0, 500.0),
             timestamp_ms: 1120,
@@ -767,7 +819,7 @@ mod tests {
 
         // Hold + drag up -> vertical DockSwipe (Began -> Changed -> Ended)
         engine.handle_input(InputEvent::GestureButton {
-            pressed: true,
+            held: Some(ThumbButton::Gesture),
             app: app.clone(),
             cursor: (500.0, 500.0),
             timestamp_ms: 2000,
@@ -789,7 +841,7 @@ mod tests {
             }) if *delta < 0.0
         ));
         let ended = engine.handle_input(InputEvent::GestureButton {
-            pressed: false,
+            held: None,
             app,
             cursor: (500.0, 420.0),
             timestamp_ms: 2150,
