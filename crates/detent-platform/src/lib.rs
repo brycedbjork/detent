@@ -169,6 +169,19 @@ pub fn apply_live_config(cfg: &Config) {
     }
 }
 
+/// Whether this process's daemon receives mouse events yet, where the OS can withhold them
+/// (macOS, until Accessibility is granted). `None` where it can't.
+pub fn input_active() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(macos::input_active())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Apply device HID++ clutch/hi-res/divert configuration immediately (e.g. from `detent clutch`).
 pub fn apply_hardware_config(cfg: &Config) -> Result<Option<ProbedDevice>, PlatformError> {
     #[cfg(target_os = "macos")]

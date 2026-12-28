@@ -3,7 +3,21 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="${DETENT_APP_DIR:-$HOME/Applications/Detent.app}"
-SIGN_IDENTITY="${DETENT_SIGN_IDENTITY:--}"
+SIGN_IDENTITY="${DETENT_SIGN_IDENTITY:-}"
+SIGN_DIR="${DETENT_SIGNING_DIR:-$HOME/Library/Application Support/detent/signing}"
+SIGN_KEYCHAIN="$SIGN_DIR/detent.keychain-db"
+SIGN_ARGS=()
+if [[ -z "$SIGN_IDENTITY" && -f "$SIGN_KEYCHAIN" ]]; then
+  # Unlock before building, so a problem here never leaves the app half replaced.
+  security unlock-keychain -p "$(cat "$SIGN_DIR/keychain-password")" "$SIGN_KEYCHAIN"
+  SIGN_IDENTITY="$(security find-identity -p codesigning "$SIGN_KEYCHAIN" | awk '/Detent Local Signing/ {print $2; exit}')"
+  if [[ -z "$SIGN_IDENTITY" ]]; then
+    echo "Error: no Detent signing certificate in $SIGN_KEYCHAIN" >&2
+    exit 1
+  fi
+  SIGN_ARGS=(--keychain "$SIGN_KEYCHAIN")
+fi
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 echo "==> Building release binary..."
 cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" -p detent-cli
@@ -48,8 +62,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "==> Signing bundle (identity: $SIGN_IDENTITY)..."
-codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign --force --deep --sign "$SIGN_IDENTITY" ${SIGN_ARGS[@]+"${SIGN_ARGS[@]}"} "$APP_DIR"
 touch "$APP_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DIR" 2>/dev/null || true
 echo "Built & signed: $APP_DIR"
-echo "Tip: Pass DETENT_SIGN_IDENTITY='Apple Development: ...' to keep TCC Accessibility trust stable across rebuilds."
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "Tip: Run scripts/setup-signing-macos.sh once so macOS keeps its approvals across rebuilds."
+fi

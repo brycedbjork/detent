@@ -167,6 +167,8 @@ pub struct DeviceConfig {
     pub divert_thumb: bool,
     /// Divert the flat thumb gesture button (HID++ `0x1B04` CID `0x00C3`) for Mission Control & drag gestures.
     pub divert_gesture_button: bool,
+    /// Route the MX Master 4 Haptic Sense Panel (CID 0x01A0) to the same gesture actions.
+    pub divert_haptic_panel: bool,
     /// Automatically re-apply volatile HID++ settings after OS sleep or wireless reconnect.
     pub rearm_on_wake: bool,
 }
@@ -181,6 +183,7 @@ impl Default for DeviceConfig {
             hi_res_wheel: true,
             divert_thumb: true,
             divert_gesture_button: true,
+            divert_haptic_panel: false,
             rearm_on_wake: true,
         }
     }
