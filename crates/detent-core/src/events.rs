@@ -69,7 +69,7 @@ pub enum ThumbButton {
     /// Dedicated gesture button (CID `0x00C3`). On MX Master 4 it sits forward of Back/Forward.
     #[default]
     Gesture,
-    /// MX Master 4 Haptic Sense Panel (CID `0x01A0`) at the base of the thumb rest.
+    /// MX Master 4 Haptic Sense Panel (CID `0x01A0`), the large thumb pad. One button wherever it is pressed.
     HapticPanel,
 }
 

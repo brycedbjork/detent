@@ -35,7 +35,7 @@ pub const FEATURE_THUMB_WHEEL: u16 = 0x2150;
 pub const FEATURE_REPROG_CONTROLS_V4: u16 = 0x1B04;
 /// Logitech MX Master 3 / 3S / 4 dedicated gesture button CID (`195`).
 pub const CID_GESTURE_BUTTON: u16 = 0x00C3;
-/// The separate pressure-sensitive panel at the base of the MX Master 4 thumb rest.
+/// The separate pressure-sensitive thumb pad on MX Master 4. The whole pad reports this one CID.
 pub const CID_HAPTIC_PANEL: u16 = 0x01A0;
 
 /// The diverted thumb button held in a report. The gesture button wins if both are down.

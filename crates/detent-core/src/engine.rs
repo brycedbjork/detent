@@ -750,12 +750,13 @@ mod tests {
             cursor: (0.0, 0.0),
             timestamp_ms: 1,
         };
-        // A config written before `[haptic_panel]` existed gets App Exposé on the panel.
-        let cfg: Config = toml::from_str("[device]\ndivert_haptic_panel = true").unwrap();
+        // A config written before `[haptic_panel]` existed keeps Mission Control on the pad.
+        let cfg: Config =
+            toml::from_str("[gesture_button]\nclick_action = \"app_expose\"").unwrap();
         let mut engine = DetentEngine::new(cfg, true);
         for (button, action) in [
-            (ThumbButton::HapticPanel, GestureAction::AppExpose),
-            (ThumbButton::Gesture, GestureAction::MissionControl),
+            (ThumbButton::HapticPanel, GestureAction::MissionControl),
+            (ThumbButton::Gesture, GestureAction::AppExpose),
         ] {
             assert!(engine.handle_input(event(Some(button))).is_empty());
             assert_eq!(

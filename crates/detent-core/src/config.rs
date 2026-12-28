@@ -127,7 +127,7 @@ pub struct Config {
     /// Hardware thumb gesture button (MX Master 3S flat thumb button): click for Mission Control,
     /// hold + drag for live 3-finger Mission Control / App Exposé / Space switching.
     pub gesture_button: GestureButtonConfig,
-    /// MX Master 4 Haptic Sense Panel at the base of the thumb rest. Needs `device.divert_haptic_panel`.
+    /// MX Master 4 Haptic Sense Panel (the large thumb pad). Needs `device.divert_haptic_panel`.
     pub haptic_panel: HapticPanelConfig,
     /// Optional cross-OS pointer acceleration curve.
     pub pointer: PointerConfig,
@@ -351,7 +351,8 @@ impl Default for GestureButtonConfig {
     }
 }
 
-/// Holding the panel and dragging uses the `[gesture_button]` drag settings.
+/// Click action for the MX Master 4 thumb pad, separate from the small gesture button above it.
+/// The whole pad is one button. Holding it and dragging uses the `[gesture_button]` drag settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct HapticPanelConfig {
@@ -362,7 +363,7 @@ pub struct HapticPanelConfig {
 impl Default for HapticPanelConfig {
     fn default() -> Self {
         Self {
-            click_action: GestureAction::AppExpose,
+            click_action: GestureAction::MissionControl,
         }
     }
 }
