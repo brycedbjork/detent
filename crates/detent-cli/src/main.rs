@@ -466,7 +466,7 @@ fn main() -> Result<()> {
                             .into()
                     },
                     hint: (!active).then(|| {
-                        "On macOS, grant Accessibility to Detent.app. After a rebuild, remove its old row with minus and add the app again with plus.".into()
+                        "In Privacy & Security, approve Detent.app under System & App Protection Override (macOS 27.3), Device Control and Data Access, or Accessibility. After a rebuild, remove its old row and add the app again.".into()
                     }),
                 });
             }
